@@ -191,7 +191,7 @@ def local_db_spin(
             # the indices are created here, before the data load, so there is no
             # background index build to time
             artifact_version, _ = run_redis_pre_steps(
-                benchmark_config, conn, required_modules
+                benchmark_config, conn, required_modules, args=args
             )
 
     if dataset is None:
@@ -258,7 +258,7 @@ def local_db_spin(
     # Only run pre_steps here if create-before-load is disabled (otherwise it was already run before data loading)
     if not create_before_load:
         artifact_version, index_measurements = run_redis_pre_steps(
-            benchmark_config, redis_conns[0], required_modules
+            benchmark_config, redis_conns[0], required_modules, args=args
         )
 
     return (
