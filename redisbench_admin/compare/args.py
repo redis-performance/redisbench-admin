@@ -182,6 +182,19 @@ def create_compare_arguments(parser):
         help="The minimum period to use for the the value fetching",
     )
     parser.add_argument("--to_timestamp", default=None)
+    parser.add_argument(
+        "--comparison_from_timestamp",
+        type=int,
+        default=None,
+        help=(
+            "Ignore comparison samples older than this timestamp (ms since "
+            "epoch). Unlike --from_timestamp, the baseline window is left "
+            "untouched, so the samples of a branch whose code changed "
+            "significantly can be discarded without shortening the baseline. "
+            "Has no effect when older than the baseline start "
+            "(--from_timestamp/--from-date)."
+        ),
+    )
 
     parser.add_argument(
         "--grafana_base_dashboard",
