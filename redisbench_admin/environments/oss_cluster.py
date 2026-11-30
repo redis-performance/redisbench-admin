@@ -17,7 +17,6 @@ from redisbench_admin.utils.utils import (
     generate_common_server_args,
 )
 
-
 CLUSTER_BUS_PORT_PROTECTED_MODE = "cluster-bus-port-protected-mode"
 
 

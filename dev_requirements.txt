@@ -1,5 +1,5 @@
 click==8.1.7
-black==24.4.2
+black==26.10.1
 flake8==7.1.0
 flynt~=0.69.0
 isort==5.10.1

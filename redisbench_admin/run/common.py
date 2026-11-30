@@ -736,6 +736,7 @@ def extract_test_feasible_setups(
         for setup_name in feasible_setups_list:
             if default_specs is not None:
                 feasible_setups_map[setup_name] = {}
+                # fmt: off
                 #  spec:
                 #   setups:
                 #   - name: oss-standalone
@@ -766,6 +767,7 @@ def extract_test_feasible_setups(
                 #         module-oss:
                 #           WORKERS: 6
                 #           MIN_OPERATION_WORKERS: 6
+                # fmt: on
                 if "setups" in default_specs:
                     for setup in default_specs["setups"]:
                         if setup_name == setup["name"]:

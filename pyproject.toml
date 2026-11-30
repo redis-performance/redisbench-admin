@@ -50,7 +50,7 @@ docker = ">=7.1.0"
 pytest = "^8.0.0"
 pytest-cov = "^6.0.0"
 codecov = "2.1.13"
-black = "24.3.0"
+black = "26.10.1"
 flake8 = "^5.0.0"
 
 [build-system]

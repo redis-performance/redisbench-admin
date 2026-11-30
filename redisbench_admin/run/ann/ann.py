@@ -1,6 +1,5 @@
 from importlib.resources import files
 
-
 ANN_MULTIRUN_PATH = str(files("redisbench_admin").joinpath("run/ann/pkg/multirun.py"))
 
 

@@ -21,6 +21,7 @@ If parca-agent is not installed / not active, this module is a no-op
 (we log once and move on). Failures in this path never abort a
 benchmark -- profiling labels are nice-to-have, not load-bearing.
 """
+
 import logging
 
 from redisbench_admin.utils.remote import execute_remote_commands
