@@ -616,7 +616,6 @@ def check_dbconfig_keyspacelen_requirement(
 # --- maxmemory cap ------------------------------------------------------------
 
 GIB = 1024**3
-MAXMEMORY_OS_RESERVE_BYTES = 4 * GIB
 MAXMEMORY_PCT_KEY = "maxmemory_pct"
 
 
@@ -665,16 +664,12 @@ def resolve_maxmemory_pct(cli_pct, benchmark_config, dbconfig_keyname="dbconfig"
 
 
 def _compute_maxmemory_cap_bytes(total_system_memory, pct):
-    """Return the host-wide Redis memory budget: pct% of total_system_memory,
-    while always leaving MAXMEMORY_OS_RESERVE_BYTES (4 GiB) for the OS when the
-    host has more than that.
+    """Return the host-wide Redis memory budget: pct% of total_system_memory.
 
-    For tiny instances (total <= 4 GiB), only the pct cap applies.
+    The headroom left for the OS is the remaining (100 - pct)%, so it scales
+    with the host and the budget grows monotonically with the host memory.
     """
-    pct_cap = int(total_system_memory * pct / 100)
-    if total_system_memory > MAXMEMORY_OS_RESERVE_BYTES:
-        return min(pct_cap, total_system_memory - MAXMEMORY_OS_RESERVE_BYTES)
-    return pct_cap
+    return int(total_system_memory * pct / 100)
 
 
 def apply_maxmemory_cap(

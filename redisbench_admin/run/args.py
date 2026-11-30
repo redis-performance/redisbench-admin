@@ -149,7 +149,7 @@ def common_run_args(parser):
         type=maxmemory_pct_arg,
         required=False,
         default=None,
-        help="Cap Redis maxmemory to this percentage of the DB host's total_system_memory ( always leaving 4 GiB for the OS on hosts with more than that ), split evenly across the shards on the host. Applied after the DB is up and before any data load or dbconfig init_commands, so that a workload outgrowing the host hits Redis OOM errors instead of the kernel OOM killer. Overrides the spec's `dbconfig.maxmemory_pct`. 0 disables the cap, even if the spec asks for one. When neither this flag nor the spec field are set, maxmemory is left untouched. Range: [0, 100].",
+        help="Cap Redis maxmemory to this percentage of the DB host's total_system_memory, split evenly across the shards on the host. Applied after the DB is up and before any data load or dbconfig init_commands, so that a workload outgrowing the host hits Redis OOM errors instead of the kernel OOM killer. Overrides the spec's `dbconfig.maxmemory_pct`. 0 disables the cap, even if the spec asks for one. When neither this flag nor the spec field are set, maxmemory is left untouched. Range: [0, 100].",
     )
     parser.add_argument(
         "--runner-group-member-id",

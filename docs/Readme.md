@@ -172,9 +172,9 @@ The same can be set for a whole run with `--maxmemory-pct <N>` ( on both
 
 - this is opt-in. With neither the flag nor the spec field set, nothing is sent to
   Redis and `maxmemory` keeps whatever the server was started with.
-- the host budget is `N%` of `total_system_memory`, lowered if needed so that at
-  least 4 GiB are always left for the OS ( on hosts with more than 4 GiB ).
-  That budget is split evenly across the shards, as every topology redisbench-admin
+- the host budget is `N%` of `total_system_memory`; the remaining `(100 - N)%`
+  is the headroom left for the OS and the benchmark tooling, so pick `N` with the
+  host size in mind. That budget is split evenly across the shards, as every topology redisbench-admin
   spins up places all of its primaries on the same DB host: on an `oss-cluster`
   with 4 shards and `maxmemory_pct: 80`, each shard gets 20% of the host.
 - it is applied once the DB is up, before the data load ( `dbconfig` preload tool
@@ -193,6 +193,10 @@ The same can be set for a whole run with `--maxmemory-pct <N>` ( on both
   rejected on the command line.
 - a test that reuses the environment of a previous test keeps the cap that was
   applied when that environment was spun up.
+- the cap is applied with `CONFIG SET` and is not reverted at the end of the run.
+  When pointing redisbench-admin at a server it did not start ( e.g.
+  `--skip-redis-spin` / `--skip-db-setup` ), the lowered `maxmemory` stays on
+  that server afterwards.
 
 ## Secondary index build time (`Measurements.index_time_secs`)
 

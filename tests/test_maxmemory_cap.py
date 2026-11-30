@@ -15,7 +15,6 @@ import redis
 from redisbench_admin.run.args import maxmemory_pct_arg
 from redisbench_admin.run.common import (
     GIB,
-    MAXMEMORY_OS_RESERVE_BYTES,
     _compute_maxmemory_cap_bytes,
     apply_maxmemory_cap,
     resolve_maxmemory_pct,
@@ -156,15 +155,17 @@ def test_compute_cap_pct_wins_on_large_hosts():
     assert _compute_maxmemory_cap_bytes(128 * GIB, 80) == int(128 * GIB * 0.8)
 
 
-def test_compute_cap_os_reserve_wins_on_small_hosts():
-    # 90% of 8 GiB would leave less than 4 GiB for the OS
-    assert _compute_maxmemory_cap_bytes(8 * GIB, 90) == 8 * GIB - (
-        MAXMEMORY_OS_RESERVE_BYTES
-    )
-
-
-def test_compute_cap_no_os_reserve_on_tiny_hosts():
+def test_compute_cap_is_pct_on_small_hosts():
+    assert _compute_maxmemory_cap_bytes(8 * GIB, 90) == int(8 * GIB * 0.9)
     assert _compute_maxmemory_cap_bytes(2 * GIB, 50) == GIB
+
+
+def test_compute_cap_grows_monotonically_with_the_host():
+    # no step around any host size: a slightly bigger host never gets less
+    sizes = [4 * GIB - 1, 4 * GIB, 4 * GIB + 1, int(4.5 * GIB), 5 * GIB]
+    caps = [_compute_maxmemory_cap_bytes(s, 80) for s in sizes]
+    assert caps == sorted(caps)
+    assert _compute_maxmemory_cap_bytes(4 * GIB + 1, 80) > 3 * GIB
 
 
 # --- apply_maxmemory_cap -------------------------------------------------------
@@ -204,10 +205,9 @@ def test_apply_splits_the_host_budget_across_every_shard():
     assert sum(result) <= int(128 * GIB * 0.75)
 
 
-def test_apply_split_uses_the_os_reserved_host_budget():
-    # 90% of 8 GiB is above total - 4 GiB, so the host budget is 4 GiB
+def test_apply_split_on_a_small_host():
     conns = [FakeRedis(total_system_memory=8 * GIB, port=p) for p in range(4)]
-    assert apply_maxmemory_cap(conns, {"dbconfig": {"maxmemory_pct": 90}}) == [
+    assert apply_maxmemory_cap(conns, {"dbconfig": {"maxmemory_pct": 50}}) == [
         GIB
     ] * 4
 
