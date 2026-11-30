@@ -7,6 +7,8 @@ import redis
 
 from redisbench_admin.compare.args import create_compare_arguments
 from redisbench_admin.compare.compare import (
+    _latest_timestamp,
+    arch_filters,
     build_upsert_marker,
     check_regression_comment,
     compare_command_logic,
@@ -102,6 +104,7 @@ def _run_comparison(
     triggering_env: str = "circleci",
     architectures: Optional[str] = None,
     no_cross_arch: bool = False,
+    extra_args: Optional[list[str]] = None,
 ) -> CompareResult:
     """Helper to run comparison logic.
 
@@ -140,6 +143,7 @@ def _run_comparison(
         cli_args += ["--architectures", architectures]
     if no_cross_arch:
         cli_args += ["--no-cross-arch"]
+    cli_args += extra_args or []
     args = parser.parse_args(args=cli_args)
     return CompareResult(*compare_command_logic(args, "tool", "v0"))
 
@@ -499,9 +503,145 @@ def test_compare_architectures_single_entry_no_cross_arch() -> None:
     assert "## Cross-arch delta" not in result.comment_body
 
 
+def test_compare_x86_ignores_aarch64_series() -> None:
+    """The x86_64 section must not read aarch64 series, which match all the
+    other filters. With only aarch64 data on the comparison branch, x86_64
+    has nothing to compare."""
+    conn = _get_redis_connection()
+    if conn is None:
+        pytest.skip("Redis not available (RTS_DATASINK_HOST or RTS_PORT not set)")
+    rts, rts_host, rts_port, rts_pass = conn
+    rts.flushall()
+
+    for branch, arch in (("master", "x86_64"), ("feature", "aarch64")):
+        _export_benchmark_data(
+            rts_host,
+            rts_port,
+            rts_pass,
+            branch,
+            "org",
+            "repo",
+            architecture=arch,
+        )
+    result = _run_comparison(
+        rts_host,
+        rts_port,
+        rts_pass,
+        "master",
+        "feature",
+        "org",
+        "repo",
+        architectures="x86_64",
+    )
+    assert result.total_comparison_points == 0
+
+
+def test_compare_x86_matches_series_without_arch_label() -> None:
+    """x86 series exported before the `arch` label existed don't carry it,
+    and the x86_64 section must still read them."""
+    conn = _get_redis_connection()
+    if conn is None:
+        pytest.skip("Redis not available (RTS_DATASINK_HOST or RTS_PORT not set)")
+    rts, rts_host, rts_port, rts_pass = conn
+    rts.flushall()
+
+    for branch in ("master", "feature"):
+        _export_benchmark_data(
+            rts_host,
+            rts_port,
+            rts_pass,
+            branch,
+            "org",
+            "repo",
+            architecture="x86_64",
+        )
+    # TS.ALTER replaces the whole label set, so write back all but `arch`.
+    unlabelled = rts.ts().queryindex(["branch=master"])
+    assert unlabelled
+    for key in unlabelled:
+        labels = rts.ts().info(key).labels
+        del labels["arch"]
+        rts.ts().alter(key, labels=labels)
+    result = _run_comparison(
+        rts_host,
+        rts_port,
+        rts_pass,
+        "master",
+        "feature",
+        "org",
+        "repo",
+        architectures="x86_64",
+    )
+    assert result.total_comparison_points > 0
+
+
+def test_compare_comparison_from_timestamp_drops_older_samples() -> None:
+    """--comparison_from_timestamp drops the comparison samples taken before
+    it, while the baseline, whose samples are all older, is still read."""
+    conn = _get_redis_connection()
+    if conn is None:
+        pytest.skip("Redis not available (RTS_DATASINK_HOST or RTS_PORT not set)")
+    rts, rts_host, rts_port, rts_pass = conn
+    rts.flushall()
+
+    for branch in ("master", "feature"):
+        _export_benchmark_data(rts_host, rts_port, rts_pass, branch, "org", "repo")
+    # Halve the exported comparison samples, as if from older and slower code,
+    # then add a sample of the current code, back to the baseline value.
+    feature_keys = rts.keys("*/feature/*")
+    samples = {key: rts.ts().range(key, "-", "+") for key in feature_keys}
+    reset_ms = max(ts for points in samples.values() for ts, _ in points) + 1
+    for key, points in samples.items():
+        for ts, value in points:
+            rts.ts().add(key, ts, value / 2, duplicate_policy="last")
+        rts.ts().add(key, reset_ms + 1000, points[-1][1])
+
+    def run(comparison_from_ms: int) -> CompareResult:
+        return _run_comparison(
+            rts_host,
+            rts_port,
+            rts_pass,
+            "master",
+            "feature",
+            "org",
+            "repo",
+            extra_args=[
+                "--last_n_comparison",
+                "20",
+                "--comparison_from_timestamp",
+                str(comparison_from_ms),
+            ],
+        )
+
+    mixed = run(0)
+    assert mixed.total_unstable_comparison == mixed.total_comparison_points > 0
+    assert "comparison samples from" not in mixed.comment_body
+
+    # A cutoff that keeps every sample changes nothing but the time period.
+    first_ms = min(ts for points in samples.values() for ts, _ in points)
+    cut = run(first_ms)
+    assert cut.total_unstable_comparison == cut.total_comparison_points > 0
+    assert "(comparison samples from " in cut.comment_body
+
+    reset = run(reset_ms)
+    assert reset.total_stable == reset.total_comparison_points > 0
+    assert "N/A" not in reset.comment_body
+
+
 # ----------------------------------------------------------------------------
-# Unit tests for the PR-comment upsert marker / matcher. No live RTS required.
+# Unit tests. No live RTS required.
 # ----------------------------------------------------------------------------
+
+
+def test_arch_filters() -> None:
+    assert arch_filters("x86_64") == ["arch!=aarch64"]
+    assert arch_filters("aarch64") == ["arch=aarch64"]
+
+
+def test_latest_timestamp() -> None:
+    assert _latest_timestamp(None, None) is None
+    assert _latest_timestamp("100", None) == 100
+    assert _latest_timestamp(100, 200) == 200
 
 
 class _FakeComment:

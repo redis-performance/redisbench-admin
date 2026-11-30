@@ -29,6 +29,7 @@ from redisbench_admin.profilers.profilers_schema import (
 )
 from redisbench_admin.run.args import PROFILE_FREQ
 from redisbench_admin.run.common import (
+    background_client_tool_sanity_check,
     prepare_benchmark_parameters,
     get_start_time_vars,
     BENCHMARK_REPETITIONS,
@@ -38,9 +39,12 @@ from redisbench_admin.run.common import (
     run_redis_post_steps,
 )
 from redisbench_admin.run.metrics import (
+    CPU_USAGE_SUMMARY_METRIC_NAMES,
     from_info_to_overall_shard_cpu,
+    collect_info_metrics,
     collect_redis_metrics,
     collect_cpu_data,
+    reset_cpu_stats,
 )
 
 from redisbench_admin.run.redistimeseries import (
@@ -57,7 +61,7 @@ from redisbench_admin.run.run import (
 )
 from redisbench_admin.run_local.local_db import local_db_spin
 from redisbench_admin.run_local.local_helpers import (
-    run_local_benchmark,
+    run_local_full_benchmark,
     check_benchmark_binaries_local_requirements,
 )
 from redisbench_admin.profilers.profilers_local import (
@@ -81,6 +85,48 @@ from redisbench_admin.utils.results import (
 )
 
 import threading
+
+
+def prepare_local_background_client(
+    benchmark_config,
+    allowed_tools,
+    port,
+    host,
+    cluster_api_enabled,
+    redis_password,
+):
+    if "background_clientconfig" not in benchmark_config:
+        return None, None
+
+    (
+        background_benchmark_tool,
+        background_benchmark_path,
+        background_benchmark_workdir,
+    ) = check_benchmark_binaries_local_requirements(
+        benchmark_config,
+        allowed_tools,
+        config_key="background_clientconfig",
+    )
+    background_client_tool_sanity_check(background_benchmark_tool)
+
+    background_command, _ = prepare_benchmark_parameters(
+        benchmark_config,
+        background_benchmark_path,
+        port,
+        host,
+        None,
+        False,
+        background_benchmark_workdir,
+        cluster_api_enabled,
+        "background_clientconfig",
+        None,
+        None,
+        None,
+        None,
+        redis_password,
+    )
+    logging.info("Prepared background benchmark command")
+    return background_benchmark_tool, background_command
 
 
 def run_local_command_logic(args, project_name, project_version):
@@ -416,6 +462,18 @@ def run_local_command_logic(args, project_name, project_version):
                                     benchmark_config, args.allowed_tools
                                 )
 
+                                (
+                                    background_benchmark_tool,
+                                    background_command,
+                                ) = prepare_local_background_client(
+                                    benchmark_config,
+                                    args.allowed_tools,
+                                    args.port,
+                                    args.host,
+                                    cluster_api_enabled,
+                                    args.password,
+                                )
+
                                 # For ftsb tools, set up log file path
                                 local_log_out_file = None
                                 if "ftsb_" in benchmark_tool:
@@ -470,6 +528,7 @@ def run_local_command_logic(args, project_name, project_version):
 
                                 # run the benchmark
 
+                                reset_cpu_stats()
                                 cpu_stats_thread = threading.Thread(
                                     target=collect_cpu_data,
                                     args=(redis_conns, 5.0, 1.0),
@@ -530,25 +589,44 @@ def run_local_command_logic(args, project_name, project_version):
 
                                     # Skip benchmark execution and continue to next test
                                 else:
-                                    stdout, stderr = run_local_benchmark(
-                                        benchmark_tool, command
-                                    )
+                                    try:
+                                        stdout, stderr = run_local_full_benchmark(
+                                            benchmark_tool,
+                                            command,
+                                            background_benchmark_tool,
+                                            background_command,
+                                        )
+                                    except (Exception, KeyboardInterrupt):
+                                        redisbench_admin.run.metrics.BENCHMARK_RUNNING_GLOBAL = (
+                                            False
+                                        )
+                                        cpu_stats_thread.join()
+                                        raise
                                 benchmark_end_time = datetime.datetime.now()
                                 redisbench_admin.run.metrics.BENCHMARK_RUNNING_GLOBAL = (
                                     False
                                 )
                                 cpu_stats_thread.join()
-                                (
-                                    total_shards_cpu_usage,
-                                    cpu_usage_map,
-                                ) = from_info_to_overall_shard_cpu(
-                                    redisbench_admin.run.metrics.BENCHMARK_CPU_STATS_GLOBAL
-                                )
-                                logging.info(
-                                    "Total CPU usage ({:.3f} %)".format(
-                                        total_shards_cpu_usage
+                                cpu_usage_summary, cpu_usage_map = (
+                                    from_info_to_overall_shard_cpu(
+                                        redisbench_admin.run.metrics.BENCHMARK_CPU_STATS_GLOBAL
                                     )
                                 )
+                                if not cpu_usage_summary:
+                                    logging.info("Total CPU usage (n/a)")
+                                else:
+                                    logging.info(
+                                        "Total CPU usage ({:.3f} %)".format(
+                                            cpu_usage_summary[
+                                                CPU_USAGE_SUMMARY_METRIC_NAMES[0]
+                                            ]
+                                        )
+                                    )
+                                    logging.info(
+                                        "CPU usage summary: {}".format(
+                                            json.dumps(cpu_usage_summary, indent=2)
+                                        )
+                                    )
                                 logging.info(
                                     "CPU MAP: {}".format(
                                         json.dumps(cpu_usage_map, indent=2)
@@ -597,6 +675,16 @@ def run_local_command_logic(args, project_name, project_version):
                                         ]
                                     },
                                 )
+                                overall_end_time_metrics.update(cpu_usage_summary)
+
+                                info_metrics = collect_info_metrics(
+                                    redis_conns, benchmark_config.get("info_metrics")
+                                )
+                                if info_metrics:
+                                    logging.info(
+                                        "INFO metrics: {}".format(info_metrics)
+                                    )
+                                    overall_end_time_metrics.update(info_metrics)
 
                                 # run post commands after benchmark completes and
                                 # end-of-benchmark metrics have been collected, so
@@ -638,12 +726,15 @@ def run_local_command_logic(args, project_name, project_version):
                                         local_benchmark_output_filename, "r"
                                     ) as json_file:
                                         results_dict = json.load(json_file)
-                                    # server side measurements are merged into the
-                                    # client tool results so that the exporter
-                                    # section reaches them via jsonpath
-                                    if index_measurements:
+                                    # Merge server-side measurements (index build
+                                    # time and CPU distribution across shards) into
+                                    # the client results so exporters can reach
+                                    # them through JSONPath.
+                                    report_measurements = dict(index_measurements)
+                                    report_measurements.update(cpu_usage_summary)
+                                    if report_measurements:
                                         results_dict = merge_measurements_into_results(
-                                            results_dict, index_measurements
+                                            results_dict, report_measurements
                                         )
                                         with open(
                                             local_benchmark_output_filename, "w"
@@ -658,7 +749,7 @@ def run_local_command_logic(args, project_name, project_version):
                                         setup_name,
                                         setup_type,
                                         test_name,
-                                        total_shards_cpu_usage,
+                                        cpu_usage_summary,
                                         overall_end_time_metrics,
                                         [
                                             "memory_used_memory",

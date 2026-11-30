@@ -63,6 +63,93 @@ exporter:
 
 ```
 
+## CPU consumption
+
+Local and remote benchmark reports include the Redis server CPU consumed while
+the client workload ran. The value is stored under `Measurements` in the JSON
+result artifact:
+
+```json
+{
+  "Measurements": {
+    "total_shards_used_cpu_pct": 250.0,
+    "shards_count": 4,
+    "shards_cpu_usage_min_pct": 40.0,
+    "shards_cpu_usage_max_pct": 90.0,
+    "shards_cpu_usage_avg_pct": 62.5,
+    "shards_cpu_usage_median_pct": 60.0
+  }
+}
+```
+
+Each shard is represented by the 75th percentile of its CPU usage intervals
+sampled from Redis `INFO`. The report preserves `total_shards_used_cpu_pct`, the
+sum of those per-shard values, and adds their minimum, maximum, average, and
+median to show the distribution across shards. `shards_count` is the number of
+shards that contributed a valid p75 CPU value to those calculations. The total
+can exceed 100% on a multi-shard deployment; each distribution metric describes
+one shard and can also exceed 100% when a Redis process uses multiple CPU cores.
+A report omits the measurements when the run is too short to produce two
+samples. Remote benchmarks also report them when they reuse an existing
+environment because the sampler is reset independently before every benchmark.
+Benchmark definitions can export or compare them through JSONPath like other
+result metrics:
+
+```yml
+exporter:
+  redistimeseries:
+    metrics:
+      - "$.Measurements.total_shards_used_cpu_pct"
+      - "$.Measurements.shards_count"
+      - "$.Measurements.shards_cpu_usage_min_pct"
+      - "$.Measurements.shards_cpu_usage_max_pct"
+      - "$.Measurements.shards_cpu_usage_avg_pct"
+      - "$.Measurements.shards_cpu_usage_median_pct"
+  comparison:
+    metrics:
+      - "$.Measurements.shards_cpu_usage_max_pct"
+    mode: lower-better
+```
+
+## Concurrent background client
+
+A benchmark can run a second benchmark client alongside its primary client by
+defining `background_clientconfig`. Supported background tools are
+`memtier_benchmark` and `redis-benchmark` (they must also be in the configured
+allowed-tools list); tools that require a results file, such as `ftsb_*` or
+`tsbs_*`, are rejected. The primary client's result is the benchmark report and the
+only source for KPIs. The background client does not produce, transfer, or
+post-process a report, and its normal output is discarded to minimize overhead.
+
+Both clients are part of one benchmark run: a non-zero exit status from either
+client fails the run. The background client starts first and both processes
+then run concurrently.
+
+The background workload must be bounded and configured to finish within the
+primary client's expected duration. The runner waits for both clients, so a
+background workload that outlives the primary extends CPU collection and the
+reported client-tool duration. A warning is logged when the primary finishes
+first. If the primary fails, the background client is terminated immediately.
+
+For example, this runs a fixed number of HSET operations at a controlled rate
+while measuring only the time-limited query workload:
+
+```yml
+clientconfig:
+  benchmark_type: mixed
+  tool: memtier_benchmark
+  arguments: "--test-time 180 -c 16 -t 4 --command 'FT.SEARCH idx ...'"
+
+background_clientconfig:
+  tool: memtier_benchmark
+  arguments: "-c 1 -t 1 --requests 99875 --rate-limiting 555 --command 'HSET __key__ update_date_ts 1450000000'"
+```
+
+`benchmark_type: mixed` describes the dataset lifecycle: the benchmark mutates
+the dataset and therefore must not be treated as read-only for environment
+reuse. It is independent of whether one client mixes several commands or two
+separate clients generate the read and write traffic.
+
 ## Secondary index build time (`Measurements.index_time_secs`)
 
 Before handing over to the client tool, the runners always block until every
@@ -162,6 +249,33 @@ Notes:
   environment of a previous test records none.
 - this is a measurement, not a gate. Nothing here fails a run.
 
+## Extra INFO fields at the end of the run (`info_metrics`)
+
+A benchmark can ask for Redis `INFO` fields that are not collected by default, for
+example a RediSearch counter that explains a result. After the benchmark completes the
+runners read them once, log them as `INFO metrics: {...}`, and export them with the
+other end of run metrics (`used_memory`, the CPU summary) to RedisTimeSeries.
+
+```yml
+info_metrics:
+  - section: search_vector_index
+    fields:
+      - search_hnsw_direct_main_thread_insertions
+      - search_tiered_index_frontend_buffer_size
+```
+
+- `section` is the `INFO` section as the server reports it. A module prefixes both its
+  sections and its fields with its name, as in `INFO search_vector_index`.
+- The metric name is `<section>_<field>`, and numeric scalar values are summed across
+  shards (a dict-valued field is flattened per shard instead, as for the other INFO
+  metrics).
+- Only numeric fields are collected. A section or field the server does not report is
+  left out, and a malformed entry, a value that is not a list, or an error while reading `INFO` is
+  logged as a warning, so this never fails a run. If one shard of a cluster fails to
+  answer, the values of the other shards are still reported.
+- The values are read after the client tool finished, so they describe the whole run
+  (counters accumulate from the start of the server).
+
 # Running benchmarks
 
 The benchmark automation currently allows running benchmarks in various environments:
@@ -211,6 +325,9 @@ You can change the metric and metric mode via `--metric_name` and `--metric_mode
 
 By default, the tool checks for the last week datapoints, and uses the most recent one per branch.
 You can control the time-range of the comparison using `--from_timestamp` and `--to_timestamp` arguments.
+To discard only the comparison branch samples taken before a given point in time (e.g. after the branch code
+changed significantly), use `--comparison_from_timestamp` (ms since epoch): the baseline window is left untouched,
+and the PR comment notes from when the comparison samples are taken.
 
 Bellow, you can find an example comparing RedisJSON 1.0 vs master branch:
 
