@@ -602,16 +602,10 @@ def _push_run_results(
         "./tests/test_data/tsbs_load_redistimeseries_result.json", "r"
     ) as json_file:
         results_dict = json.load(json_file)
-    (
-        _,
-        _,
-        default_metrics,
-        exporter_timemetric_path,
-        _,
-        _,
-    ) = process_default_yaml_properties_file(
+    defaults = process_default_yaml_properties_file(
         None, None, None, "1.yml", None, defaults_yml
     )
+    default_metrics, exporter_timemetric_path = defaults[2], defaults[3]
     results_dict["Totals"]["rowRate"] *= row_rate_factor
     _, start_time_ms, _ = get_start_time_vars()
     timeseries_test_sucess_flow(
