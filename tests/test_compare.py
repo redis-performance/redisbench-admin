@@ -594,7 +594,7 @@ def test_compare_comparison_from_timestamp_drops_older_samples() -> None:
     for key, points in samples.items():
         for ts, value in points:
             rts.ts().add(key, ts, value / 2, duplicate_policy="last")
-            rts.ts().add(key, reset_ms + 1000, value)
+        rts.ts().add(key, reset_ms + 1000, points[-1][1])
 
     def run(comparison_from_ms: int) -> CompareResult:
         return _run_comparison(
