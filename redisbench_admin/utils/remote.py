@@ -6,6 +6,7 @@
 
 import configparser
 import logging
+import numbers
 import os
 import sys
 import tempfile
@@ -918,6 +919,40 @@ def _prepare_timeseries_entries(time_series_dict: dict):
     return entries
 
 
+def _is_missing_key_error(error):
+    # TS.INFO on a key that does not exist; the wording has been stable across
+    # RedisTimeSeries releases ("ERR TSDB: the key does not exist").
+    return "does not exist" in str(error).lower()
+
+
+def _is_already_exists_error(error):
+    return "already exists" in str(error).lower()
+
+
+def _normalize_ts_number(value):
+    """Return a value redis-py will encode as the number it represents, or None.
+
+    The pipeline packs every queued command before sending any of them, so a
+    single value the encoder rejects (numpy.int64, Decimal, ...) would raise
+    DataError and lose the whole push, where the old per-call path lost only that
+    datapoint. Numeric types are therefore cast to plain int/float first. That
+    also matters for float subclasses such as numpy.float64, which redis-py
+    encodes with repr() -- "np.float64(1.5)" under numpy 2 -- and the server
+    rejects. Strings are passed through for the server to parse, as before.
+    bool and anything else non-numeric is refused, matching the DataError the
+    encoder used to raise for those per datapoint.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (str, bytes)):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        return float(value)
+    return None
+
+
 def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
     """Write every series and datapoint in two round trips.
 
@@ -938,9 +973,23 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
 
     Two round trips total, independent of how many series there are.
 
-    Errors are read out of the pipeline results rather than caught per call, so
-    the returned (errors, inserts) counts keep the same meaning: a partial
-    failure must not be able to look like a clean push.
+    Error contract (the same one the per-series loop this replaces had; only
+    the granularity differs, since a raise now happens per pipeline rather than
+    part-way through the series):
+
+    * returns (datapoint_errors, datapoint_inserts).
+    * a socket timeout is logged and counted, not raised; every datapoint of
+      the failed pipeline counts as an error.
+    * datasink-level failures -- ConnectionError and anything else execute()
+      raises that is not a timeout -- propagate, so the caller decides whether
+      the run fails.
+    * a failed TS.INFO (other than "key does not exist"), TS.CREATE (other than
+      "already exists"), TS.ALTER or PEXPIRE is raised, after the datapoints of
+      the same pipeline have been counted and logged.
+    * a TS.CREATE answered with "already exists" (a concurrent runner, or the
+      pipeline replayed by retry_on_timeout) is benign: the labels of that
+      series are reconciled with TS.INFO/TS.ALTER, as the old code did.
+    * a rejected or unencodable datapoint costs only that datapoint.
     """
     datapoint_errors = 0
     datapoint_inserts = 0
@@ -950,6 +999,7 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
     entries = _prepare_timeseries_entries(time_series_dict)
     if len(entries) == 0:
         return datapoint_errors, datapoint_inserts
+    total_datapoints = sum(len(ts.get("data", {})) for _, ts in entries)
 
     # --- round trip 1: which series exist, and with which labels ---
     probe = rts.ts().pipeline(transaction=False)
@@ -957,26 +1007,33 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
         probe.info(timeseries_name)
     try:
         infos = probe.execute(raise_on_error=False)
-    except redis.exceptions.RedisError as e:
-        # raise_on_error=False only covers per-command ResponseErrors. A timeout
-        # or connection error still raises out of execute(); the old per-series
-        # loop counted it and carried on, so keep the "returns counts, does not
-        # raise" contract rather than failing the whole benchmark run.
-        total = sum(len(ts.get("data", {})) for _, ts in entries)
+    except redis.exceptions.TimeoutError as e:
+        # raise_on_error=False only covers per-command ResponseErrors; transport
+        # errors still raise out of execute(). The old per-series loop counted
+        # timeouts and carried on, so do the same. Any other error (connection
+        # refused/reset, ...) propagates, as it did before.
         logging.error(
-            "Error while probing {} timeseries, no datapoints were pushed: {}".format(
-                len(entries), e
-            )
+            "Timeout while probing {} timeseries, no datapoints were pushed: "
+            "{}".format(len(entries), e)
         )
-        return total, 0
+        return total_datapoints, 0
     if len(infos) != len(entries):
-        total = sum(len(ts.get("data", {})) for _, ts in entries)
         logging.error(
             "Probe returned {} results for {} series; skipping the push.".format(
                 len(infos), len(entries)
             )
         )
-        return total, 0
+        return total_datapoints, 0
+    for (timeseries_name, _), info in zip(entries, infos):
+        if isinstance(info, Exception) and not _is_missing_key_error(info):
+            # e.g. WRONGTYPE, or the module is not loaded. The old code raised
+            # here too (TS.INFO/TS.CREATE outside any handler).
+            logging.error(
+                "Error on TS.INFO for timeseries named {}: {}".format(
+                    timeseries_name, info
+                )
+            )
+            raise info
 
     # --- round trip 2: create or realign, then write every datapoint ---
     writer = rts.ts().pipeline(transaction=False)
@@ -991,7 +1048,7 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
                 )
             )
             writer.create(timeseries_name, labels=labels, chunk_size=128)
-            planned.append(("create", timeseries_name, None))
+            planned.append(("create", timeseries_name, time_series))
         else:
             existing_labels = dict(getattr(info, "labels", None) or {})
             if existing_labels != labels:
@@ -1003,46 +1060,59 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
                 planned.append(("alter", timeseries_name, None))
 
         for timestamp, value in time_series.get("data", {}).items():
-            # The pipeline packs every command before sending anything, so one
-            # value the client cannot encode (None, bool) would raise DataError
-            # for the whole push. Reject it here and count it, as the old
-            # per-datapoint handler did.
-            if value is None or isinstance(value, bool):
-                logging.warning(
-                    "Skipping datapoint ({} : {}) in timeseries named {}: "
-                    "value is not numeric.".format(timestamp, value, timeseries_name)
-                )
-                datapoint_errors += 1
-                continue
+            normalized_value = _normalize_ts_number(value)
             if timestamp is None:
                 # "*" is the auto-timestamp form. Passing the value where the
                 # timestamp belongs, as this branch used to, drops the value
                 # argument entirely and raises TypeError -- which the old
                 # per-call handler did not catch.
                 logging.warning("The provided timestamp is null. Using auto-ts")
-                writer.add(timeseries_name, "*", value, duplicate_policy="last")
+                normalized_timestamp = "*"
             else:
-                writer.add(timeseries_name, timestamp, value, duplicate_policy="last")
+                normalized_timestamp = _normalize_ts_number(timestamp)
+            if normalized_value is None or normalized_timestamp is None:
+                logging.warning(
+                    "Skipping datapoint ({} : {}) in timeseries named {}: "
+                    "timestamp or value is not numeric ({}, {}).".format(
+                        timestamp,
+                        value,
+                        timeseries_name,
+                        type(timestamp).__name__,
+                        type(value).__name__,
+                    )
+                )
+                datapoint_errors += 1
+                continue
+            writer.add(
+                timeseries_name,
+                normalized_timestamp,
+                normalized_value,
+                duplicate_policy="last",
+            )
             planned.append(("add", timeseries_name, (timestamp, value)))
 
         if expire_msecs > 0:
             writer.pexpire(timeseries_name, expire_msecs)
             planned.append(("pexpire", timeseries_name, None))
 
+    queued_adds = sum(1 for kind, _, _ in planned if kind == "add")
     try:
         results = writer.execute(raise_on_error=False)
-    except redis.exceptions.RedisError as e:
-        queued_adds = sum(1 for kind, _, _ in planned if kind == "add")
+    except redis.exceptions.TimeoutError as e:
+        # transaction=False: some of the writes may well have been applied
+        # before the reply timed out, so the outcome is unknown, not "nothing".
         logging.error(
-            "Error while writing {} datapoint(s), none are known to have been "
-            "pushed: {}".format(queued_adds, e)
+            "Timeout while writing {} datapoint(s) across {} series; unknown how "
+            "many were pushed: {}".format(queued_adds, len(entries), e)
         )
         return datapoint_errors + queued_adds, datapoint_inserts
 
-    for (kind, timeseries_name, datapoint), result in zip(planned, results):
+    raced_creates = []
+    first_fatal_error = None
+    for (kind, timeseries_name, extra), result in zip(planned, results):
         if isinstance(result, Exception):
             if kind == "add":
-                timestamp, value = datapoint
+                timestamp, value = extra
                 logging.warning(
                     "Error while inserting datapoint ({} : {}) in timeseries "
                     "named {}. {}".format(
@@ -1050,33 +1120,53 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
                     )
                 )
                 datapoint_errors += 1
+            elif kind == "create" and _is_already_exists_error(result):
+                logging.debug(
+                    "Timeseries named {} was created concurrently; checking "
+                    "its labels.".format(timeseries_name)
+                )
+                raced_creates.append((timeseries_name, extra))
             else:
                 logging.error(
                     "Error on TS.{} for timeseries named {}: {}".format(
                         kind.upper(), timeseries_name, result.__str__()
                     )
                 )
-                if kind in ("create", "alter"):
-                    # TS.ADD auto-creates the key, so the datapoints may still
-                    # have landed -- on a series without its labels. Do not let
-                    # that look like a clean push.
-                    datapoint_errors += 1
+                if first_fatal_error is None:
+                    first_fatal_error = result
         elif kind == "add":
             datapoint_inserts += 1
 
+    if len(results) != len(planned):
+        # A truncated reply means commands we queued were never answered; count
+        # those datapoints as errors so the push cannot look clean.
+        unanswered_adds = sum(
+            1 for kind, _, _ in planned[len(results) :] if kind == "add"
+        )
+        datapoint_errors += unanswered_adds
+        logging.error(
+            "Pipeline returned {} results for {} queued commands; {} datapoint(s) "
+            "are unaccounted for.".format(len(results), len(planned), unanswered_adds)
+        )
+
     logging.info(
-        "Pushed {} datapoint(s) across {} series in 2 round trips ({} error(s)).".format(
-            datapoint_inserts, len(entries), datapoint_errors
+        "Pushed {} datapoint(s) across {} series in 2 round trips ({} error(s), "
+        "{} datapoint(s) in total).".format(
+            datapoint_inserts, len(entries), datapoint_errors, total_datapoints
         )
     )
 
-    if len(results) != len(planned):
-        # A truncated reply means commands we queued were never answered, so the
-        # counts above understate what happened. Loud rather than silent.
-        logging.error(
-            "Pipeline returned {} results for {} queued commands; some writes "
-            "are unaccounted for.".format(len(results), len(planned))
-        )
+    # Benign create race: the key exists, but maybe not with our labels. Same
+    # reconciliation the old "already exists" handler ran; costs a round trip
+    # per raced series, which only happens on a race or a replayed pipeline.
+    for timeseries_name, time_series in raced_creates:
+        check_rts_labels(rts, time_series, timeseries_name)
+
+    if first_fatal_error is not None:
+        # Unlike the old loop, the datapoints were already sent alongside the
+        # failed command; for a failed TS.CREATE, TS.ADD will have auto-created
+        # the series without labels. Raising keeps that from passing as clean.
+        raise first_fatal_error
 
     return datapoint_errors, datapoint_inserts
 
@@ -1498,7 +1588,7 @@ def extract_perbranch_timeseries_from_results(
 ):
     break_by_key = "branch"
     break_by_str = "by.{}".format(break_by_key)
-    branch_time_series_dict, target_tables = common_timeseries_extraction(
+    (branch_time_series_dict, target_tables) = common_timeseries_extraction(
         break_by_key,
         break_by_str,
         datapoints_timestamp,
@@ -1540,7 +1630,7 @@ def extract_perhash_timeseries_from_results(
 ):
     break_by_key = "hash"
     break_by_str = "by.{}".format(break_by_key)
-    hash_time_series_dict, target_tables = common_timeseries_extraction(
+    (hash_time_series_dict, target_tables) = common_timeseries_extraction(
         break_by_key,
         break_by_str,
         datapoints_timestamp,
