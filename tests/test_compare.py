@@ -590,16 +590,7 @@ def _push_run_results(
     `timeseries_test_sucess_flow`. `row_rate_factor` scales Totals.rowRate
     so a platform can be made to look slower."""
     with open("./tests/test_data/common-properties-v0.1.yml", "r") as yml_file:
-        (
-            _,
-            _,
-            default_metrics,
-            exporter_timemetric_path,
-            _,
-            _,
-        ) = process_default_yaml_properties_file(
-            None, None, None, "1.yml", None, yml_file
-        )
+        defaults_yml = yml_file.read()
     with open(
         "./tests/test_data/tsbs-devops-ingestion-scale100-4days.yml", "r"
     ) as yml_file:
@@ -608,6 +599,16 @@ def _push_run_results(
         "./tests/test_data/tsbs_load_redistimeseries_result.json", "r"
     ) as json_file:
         results_dict = json.load(json_file)
+    (
+        _,
+        _,
+        default_metrics,
+        exporter_timemetric_path,
+        _,
+        _,
+    ) = process_default_yaml_properties_file(
+        None, None, None, "1.yml", None, defaults_yml
+    )
     results_dict["Totals"]["rowRate"] *= row_rate_factor
     _, start_time_ms, _ = get_start_time_vars()
     timeseries_test_sucess_flow(
