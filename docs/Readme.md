@@ -150,6 +150,50 @@ the dataset and therefore must not be treated as read-only for environment
 reuse. It is independent of whether one client mixes several commands or two
 separate clients generate the read and write traffic.
 
+## Capping Redis `maxmemory` (`dbconfig.maxmemory_pct`, `--maxmemory-pct`)
+
+A benchmark whose dataset outgrows the DB host normally ends with the kernel OOM
+killer, which can leave the host unresponsive and the run without results. To get
+Redis OOM errors instead, a benchmark can ask for `maxmemory` to be capped to a
+percentage of the host memory:
+
+```yml
+dbconfig:
+  - maxmemory_pct: 80
+  - tool: ftsb_redisearch
+  # ...
+  - init_commands:
+    - '"FT.CREATE" "idx" ...'
+```
+
+The same can be set for a whole run with `--maxmemory-pct <N>` ( on both
+`run-local` and `run-remote` ), which takes precedence over the spec field.
+`--maxmemory-pct 0` disables the cap even for benchmarks whose spec asks for one.
+
+- this is opt-in. With neither the flag nor the spec field set, nothing is sent to
+  Redis and `maxmemory` keeps whatever the server was started with.
+- the host budget is `N%` of `total_system_memory`, lowered if needed so that at
+  least 4 GiB are always left for the OS ( on hosts with more than 4 GiB ).
+  That budget is split evenly across the shards, as every topology redisbench-admin
+  spins up places all of its primaries on the same DB host: on an `oss-cluster`
+  with 4 shards and `maxmemory_pct: 80`, each shard gets 20% of the host.
+- it is applied once the DB is up, before the data load ( `dbconfig` preload tool
+  or `dataset` rdb ) and before the `init_commands`, whatever the
+  `create_before_load` ordering. An rdb that the local runner loads when it starts
+  `redis-server` is loaded before the cap; if it is already above it, a warning is
+  logged and writes are rejected or keys evicted as per `maxmemory-policy`.
+- it only ever lowers the limit: a shard already started with a non-zero
+  `maxmemory` at or below its share keeps it. What was done is logged per shard.
+- `total_system_memory` is the memory of the host as Redis reports it, **not** a
+  cgroup / container memory limit. When Redis runs in a container with a memory
+  limit below the host memory, size the percentage accordingly, or set
+  `maxmemory` explicitly via `dbconfig.configuration-parameters` instead.
+- an invalid spec value ( not an integer in `[0, 100]` ) is logged as a warning and
+  no cap is applied, it does not fail the run. An invalid `--maxmemory-pct` is
+  rejected on the command line.
+- a test that reuses the environment of a previous test keeps the cap that was
+  applied when that environment was spun up.
+
 ## Secondary index build time (`Measurements.index_time_secs`)
 
 Before handing over to the client tool, the runners always block until every

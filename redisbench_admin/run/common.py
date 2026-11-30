@@ -613,47 +613,61 @@ def check_dbconfig_keyspacelen_requirement(
     return required, keyspacelen, keyspacelen_min
 
 
-# --- maxmemory cap helpers --------------------------------------------------
+# --- maxmemory cap ------------------------------------------------------------
 
 GIB = 1024**3
 MAXMEMORY_OS_RESERVE_BYTES = 4 * GIB
+MAXMEMORY_PCT_KEY = "maxmemory_pct"
 
 
-def _get_maxmemory_pct_from_dbconfig(benchmark_config, dbconfig_keyname="dbconfig"):
-    """Return spec-level `dbconfig.maxmemory_pct` (int), or None if not set.
+def parse_maxmemory_pct(value):
+    """Return `value` as an int in [0, 100]; raise ValueError otherwise."""
+    if isinstance(value, bool):
+        raise ValueError("expected an integer, got a boolean")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("expected an integer, got {}".format(value))
+    pct = int(value)
+    if not 0 <= pct <= 100:
+        raise ValueError("{} is out of range [0, 100]".format(pct))
+    return pct
 
-    Handles both spec formats: `dbconfig` as a dict, and `dbconfig` as a list
-    of single-key dicts.
+
+def resolve_maxmemory_pct(cli_pct, benchmark_config, dbconfig_keyname="dbconfig"):
+    """Resolve the maxmemory cap percentage for a benchmark.
+
+    Precedence: `--maxmemory-pct` (when given) > spec `dbconfig.maxmemory_pct`
+    > no cap. A value of 0 explicitly disables the cap, so `--maxmemory-pct 0`
+    turns off a cap the spec asks for. An invalid value is logged and ignored
+    (no cap) rather than failing the run.
+
+    Returns the percentage as an int in (0, 100], or None when no cap applies.
     """
-    if dbconfig_keyname not in benchmark_config:
-        return None
-    dbconfig = benchmark_config[dbconfig_keyname]
-    if isinstance(dbconfig, dict):
-        v = dbconfig.get("maxmemory_pct")
-        return int(v) if v is not None else None
-    if isinstance(dbconfig, list):
-        for k in dbconfig:
-            if isinstance(k, dict) and "maxmemory_pct" in k:
-                return int(k["maxmemory_pct"])
-    return None
-
-
-def _resolve_maxmemory_pct(args, benchmark_config, dbconfig_keyname="dbconfig"):
-    """CLI `--no-maxmemory-cap` > CLI `--maxmemory-pct` > spec `dbconfig.maxmemory_pct`.
-
-    Returns the resolved pct (int in (0, 100]) or None to skip the cap.
-    """
-    if getattr(args, "no_maxmemory_cap", False):
-        return None
-    cli_pct = getattr(args, "maxmemory_pct", None)
     if cli_pct is not None:
-        return cli_pct
-    return _get_maxmemory_pct_from_dbconfig(benchmark_config, dbconfig_keyname)
+        source, value = "--maxmemory-pct", cli_pct
+    else:
+        source = "{}.{}".format(dbconfig_keyname, MAXMEMORY_PCT_KEY)
+        value = _dbconfig_value(benchmark_config, MAXMEMORY_PCT_KEY, dbconfig_keyname)
+        if value is None:
+            return None
+    try:
+        pct = parse_maxmemory_pct(value)
+    except (TypeError, ValueError) as e:
+        logging.warning(
+            "Ignoring invalid {}={!r} ({}). Not capping maxmemory.".format(
+                source, value, e
+            )
+        )
+        return None
+    if pct == 0:
+        logging.info("maxmemory cap disabled by {}=0".format(source))
+        return None
+    return pct
 
 
 def _compute_maxmemory_cap_bytes(total_system_memory, pct):
-    """Apply pct% cap with a floor that always leaves
-    MAXMEMORY_OS_RESERVE_BYTES (4 GiB) for the OS, when total exceeds it.
+    """Return the host-wide Redis memory budget: pct% of total_system_memory,
+    while always leaving MAXMEMORY_OS_RESERVE_BYTES (4 GiB) for the OS when the
+    host has more than that.
 
     For tiny instances (total <= 4 GiB), only the pct cap applies.
     """
@@ -663,61 +677,96 @@ def _compute_maxmemory_cap_bytes(total_system_memory, pct):
     return pct_cap
 
 
-def apply_maxmemory_cap(r, benchmark_config, args=None, dbconfig_keyname="dbconfig"):
-    """Set Redis maxmemory based on resolved pct of total_system_memory, BEFORE
-    spec init_commands run. Overwrite-with-warn if Redis already has a non-zero
-    maxmemory configured.
+def apply_maxmemory_cap(
+    redis_conns, benchmark_config, cli_pct=None, dbconfig_keyname="dbconfig"
+):
+    """Cap `maxmemory` on every primary to its share of pct% of the host memory.
 
-    No-op when no source asks for a cap.
+    No-op (nothing is sent to Redis) unless `--maxmemory-pct` or
+    `dbconfig.maxmemory_pct` asks for a cap. Must be called once the topology
+    is up and before any data is loaded or init_commands are sent.
 
-    Returns (applied_pct, applied_bytes) or (None, None).
+    Every topology spun up by redisbench-admin places all of its shards on a
+    single DB host (localhost, or the one remote DB server), and only
+    primaries are started. The host budget is therefore split evenly across
+    `redis_conns`, so N shards together never exceed pct% of the host.
+
+    An existing non-zero maxmemory that is already at or below a shard's
+    share is kept: the cap only ever lowers the limit. Failures to read or
+    set the config on a shard are logged and that shard is left untouched.
+
+    Returns the list of per-shard maxmemory values in effect after the call
+    (None for a shard that was left untouched), or None when no cap applies.
     """
-    pct = _resolve_maxmemory_pct(args, benchmark_config, dbconfig_keyname)
+    pct = resolve_maxmemory_pct(cli_pct, benchmark_config, dbconfig_keyname)
     if pct is None:
-        return None, None
-    if not (0 < pct <= 100):
-        logging.warning(
-            "Invalid maxmemory_pct=%s; must be in (0, 100]. Skipping cap.", pct
-        )
-        return None, None
-    try:
-        info = r.info("memory")
-    except Exception as e:
-        logging.warning("Failed to read INFO memory; skipping cap: %s", e)
-        return None, None
-    total = int(info.get("total_system_memory", 0))
-    if total <= 0:
-        logging.warning("INFO memory.total_system_memory missing/zero; skipping cap")
-        return None, None
-    cap = _compute_maxmemory_cap_bytes(total, pct)
-    floor_active = total > MAXMEMORY_OS_RESERVE_BYTES
-    try:
-        existing = int(r.config_get("maxmemory").get("maxmemory", 0))
-        if existing > 0 and existing != cap:
-            logging.warning(
-                "Overwriting existing Redis maxmemory=%s with %s (%d%% of "
-                "total_system_memory=%s, 4GiB OS-reserve floor active=%s)",
-                existing,
-                cap,
-                pct,
-                total,
-                floor_active,
+        return None
+    shards_on_host = len(redis_conns)
+    result = []
+    for shard_n, conn in enumerate(redis_conns):
+        prefix = "maxmemory cap (shard #{} of {})".format(shard_n + 1, shards_on_host)
+        value = None
+        try:
+            memory_info = conn.info("memory")
+            total = int(memory_info.get("total_system_memory", 0))
+            if total <= 0:
+                logging.warning(
+                    "{}: INFO memory has no total_system_memory. Skipping.".format(
+                        prefix
+                    )
+                )
+                result.append(value)
+                continue
+            host_budget = _compute_maxmemory_cap_bytes(total, pct)
+            target = host_budget // shards_on_host
+            if target <= 0:
+                # CONFIG SET maxmemory 0 would mean "unlimited"
+                logging.warning(
+                    "{}: computed limit is {} bytes. Skipping.".format(prefix, target)
+                )
+                result.append(value)
+                continue
+            details = (
+                "{}% of total_system_memory={} is {} bytes ( 4GiB OS reserve "
+                "applied: {} ), split across {} shard(s) on the host".format(
+                    pct,
+                    total,
+                    host_budget,
+                    host_budget < int(total * pct / 100),
+                    shards_on_host,
+                )
             )
-    except Exception:
-        pass
-    logging.info(
-        "Setting Redis maxmemory=%s (%d%% of total_system_memory=%s, "
-        "4GiB OS-reserve floor active=%s)",
-        cap,
-        pct,
-        total,
-        floor_active,
-    )
-    r.config_set("maxmemory", cap)
-    return pct, cap
-
-
-# ---------------------------------------------------------------------------
+            existing = int(conn.config_get("maxmemory").get("maxmemory", 0))
+            if 0 < existing <= target:
+                logging.info(
+                    "{}: keeping existing maxmemory={} as it is not above {} ({})".format(
+                        prefix, existing, target, details
+                    )
+                )
+                value = existing
+            else:
+                conn.config_set("maxmemory", target)
+                logging.info(
+                    "{}: lowered maxmemory from {} to {} ({})".format(
+                        prefix,
+                        existing if existing > 0 else "0 (unlimited)",
+                        target,
+                        details,
+                    )
+                )
+                value = target
+            used_memory = int(memory_info.get("used_memory", 0))
+            if used_memory > value:
+                logging.warning(
+                    "{}: used_memory={} is already above maxmemory={}. Writes "
+                    "will be rejected or keys evicted, as per maxmemory-policy.".format(
+                        prefix, used_memory, value
+                    )
+                )
+        except Exception as e:
+            logging.warning("{}: failed to apply ({}). Skipping.".format(prefix, e))
+        result.append(value)
+    return result
 
 
 def _execute_dbconfig_commands(
@@ -812,12 +861,7 @@ def _execute_dbconfig_commands(
     return res
 
 
-def execute_init_commands(benchmark_config, r, dbconfig_keyname="dbconfig", args=None):
-    # Apply the optional maxmemory cap BEFORE any spec-defined init_commands
-    # run, so that subsequent FT.CREATE / data load / benchmark all happen
-    # against the capped Redis. No-op unless --maxmemory-pct or
-    # dbconfig.maxmemory_pct is set (and --no-maxmemory-cap isn't).
-    apply_maxmemory_cap(r, benchmark_config, args, dbconfig_keyname)
+def execute_init_commands(benchmark_config, r, dbconfig_keyname="dbconfig"):
     return _execute_dbconfig_commands(
         benchmark_config,
         r,
@@ -956,7 +1000,7 @@ def merge_default_and_config_metrics(
     return exporter_timemetric_path, metrics
 
 
-def run_redis_pre_steps(benchmark_config, r, required_modules, args=None):
+def run_redis_pre_steps(benchmark_config, r, required_modules):
     """Run the pre-benchmark db steps and return (artifact_version, measurements).
 
     `measurements` holds the server side timings collected here -- currently the
@@ -970,7 +1014,7 @@ def run_redis_pre_steps(benchmark_config, r, required_modules, args=None):
     # run initialization commands before benchmark starts
     logging.info("Running initialization commands before benchmark starts.")
     execute_init_commands_start_time = datetime.datetime.now()
-    execute_init_commands(benchmark_config, r, args=args)
+    execute_init_commands(benchmark_config, r)
     # a FT.CREATE among the init commands has already kicked off its background
     # scan by the time they return, so the index build clock starts here. Anything
     # after this point -- the asm commands, the info modules round trip -- runs

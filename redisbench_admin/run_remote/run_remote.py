@@ -736,6 +736,7 @@ def run_remote_command_logic(args, project_name, project_version):
                                             ld_library_paths,
                                             extra_libs,
                                             custom_redis_server_path,
+                                            maxmemory_pct=args.maxmemory_pct,
                                         )
                                         # Track environment creation
                                         env_tracker.record_env_created(

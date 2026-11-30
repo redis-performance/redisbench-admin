@@ -22,6 +22,7 @@ from redisbench_admin.environments.oss_cluster import (
 from redisbench_admin.environments.oss_standalone import spin_up_local_redis
 from redisbench_admin.run.cluster import cluster_init_steps
 from redisbench_admin.run.common import (
+    apply_maxmemory_cap,
     run_redis_pre_steps,
     check_dbconfig_tool_requirement,
     prepare_benchmark_parameters,
@@ -181,6 +182,11 @@ def local_db_spin(
     # Setup search CLUSTERSET if enabled (after all servers are started and cluster is set up)
     setup_search_clusterset(redis_conns, args.host, args.port, args.password)
 
+    # Opt-in maxmemory cap: before any data load or init_commands
+    apply_maxmemory_cap(
+        redis_conns, benchmark_config, getattr(args, "maxmemory_pct", None)
+    )
+
     # Run pre-steps before data loading when SEARCH_CREATE_BEFORE_LOAD is enabled
     create_before_load = search_create_before_load(benchmark_config)
     if create_before_load:
@@ -191,7 +197,7 @@ def local_db_spin(
             # the indices are created here, before the data load, so there is no
             # background index build to time
             artifact_version, _ = run_redis_pre_steps(
-                benchmark_config, conn, required_modules, args=args
+                benchmark_config, conn, required_modules
             )
 
     if dataset is None:
@@ -258,7 +264,7 @@ def local_db_spin(
     # Only run pre_steps here if create-before-load is disabled (otherwise it was already run before data loading)
     if not create_before_load:
         artifact_version, index_measurements = run_redis_pre_steps(
-            benchmark_config, redis_conns[0], required_modules, args=args
+            benchmark_config, redis_conns[0], required_modules
         )
 
     return (
