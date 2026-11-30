@@ -1,6 +1,7 @@
 import json
 
 import redis
+from redis.connection import Encoder
 import yaml
 
 
@@ -834,3 +835,453 @@ def test_get_run_full_filename_branch_with_multiple_slashes():
     )
     assert "/" not in result
     assert "feat-area-thing" in result
+
+
+# --------------------------------------------------------------------------- #
+# push_data_to_redistimeseries: two round trips, whatever the series count
+# --------------------------------------------------------------------------- #
+class _FakeInfo:
+    def __init__(self, labels):
+        self.labels = labels
+
+
+class _FakePipeline:
+    """Records what was queued and hands back programmed results."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.queued = []
+
+    def info(self, key):
+        self.queued.append(("info", key))
+        return self
+
+    def create(self, key, **kwargs):
+        self.queued.append(("create", key, kwargs))
+        return self
+
+    def alter(self, key, **kwargs):
+        self.queued.append(("alter", key, kwargs))
+        return self
+
+    def add(self, key, timestamp, value, **kwargs):
+        self.queued.append(("add", key, timestamp, value))
+        return self
+
+    def pexpire(self, key, msecs):
+        self.queued.append(("pexpire", key, msecs))
+        return self
+
+    def execute(self, raise_on_error=True):
+        self.owner.executions.append(list(self.queued))
+        # redis-py packs every queued command before sending any of them, so an
+        # argument its encoder rejects fails the whole pipeline with DataError.
+        encoder = Encoder("utf-8", "strict", False)
+        for cmd in self.queued:
+            for arg in cmd[1:]:
+                if not isinstance(arg, dict):
+                    encoder.encode(arg)
+        raised = self.owner.raise_on_execution.get(len(self.owner.executions))
+        if raised is not None:
+            raise raised
+        results = []
+        for cmd in self.queued:
+            kind, key = cmd[0], cmd[1]
+            if kind == "info" and key in self.owner.failing_infos:
+                results.append(
+                    redis.exceptions.ResponseError(self.owner.failing_infos[key])
+                )
+            elif kind == "info":
+                if key in self.owner.existing:
+                    results.append(_FakeInfo(dict(self.owner.existing[key])))
+                else:
+                    results.append(
+                        redis.exceptions.ResponseError("TSDB: the key does not exist")
+                    )
+            elif kind == "add" and key in self.owner.failing_adds:
+                results.append(redis.exceptions.ResponseError("TSDB: rejected"))
+            elif kind == "create" and key in self.owner.failing_creates:
+                results.append(
+                    redis.exceptions.ResponseError(self.owner.failing_creates[key])
+                )
+            else:
+                results.append(True)
+        return results
+
+
+class _FakeTSNamespace:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def pipeline(self, transaction=True):
+        return _FakePipeline(self.owner)
+
+    # direct (non-pipelined) calls, used by check_rts_labels
+    def info(self, key):
+        self.owner.direct_calls.append(("info", key))
+        return _FakeInfo(dict(self.owner.existing.get(key, {})))
+
+    def alter(self, key, labels=None):
+        self.owner.direct_calls.append(("alter", key, labels))
+        self.owner.existing[key] = dict(labels)
+        return True
+
+
+class _FakeRTS:
+    def __init__(
+        self,
+        existing=None,
+        failing_adds=(),
+        failing_creates=None,
+        failing_infos=None,
+        raise_on_execution=None,
+    ):
+        self.existing = existing or {}
+        self.failing_adds = set(failing_adds)
+        # key -> error message returned for that TS.CREATE / TS.INFO
+        self.failing_creates = dict(failing_creates or {})
+        self.failing_infos = dict(failing_infos or {})
+        # 1-based execute() call -> exception it raises (timeout, reset, ...)
+        self.raise_on_execution = dict(raise_on_execution or {})
+        self.executions = []
+        self.direct_calls = []
+
+    def ts(self):
+        return _FakeTSNamespace(self)
+
+
+def _series(labels, data):
+    return {"labels": dict(labels), "data": dict(data)}
+
+
+def test_push_uses_two_round_trips_regardless_of_series_count():
+    for n_series in (1, 5, 40):
+        tsd = {
+            f"key/{i}": _series({"arch": "x86_64"}, {1000 + i: float(i)})
+            for i in range(n_series)
+        }
+        rts = _FakeRTS()
+        errors, inserts = push_data_to_redistimeseries(rts, tsd)
+        assert errors == 0
+        assert inserts == n_series
+        # the whole point: cost does not scale with the number of series
+        assert (
+            len(rts.executions) == 2
+        ), f"{n_series} series took {len(rts.executions)} round trips"
+
+
+def test_push_creates_missing_and_skips_create_for_existing():
+    labels = {"arch": "x86_64", "test_name": "t"}
+    tsd = {
+        "exists/1": _series(labels, {1000: 1.0}),
+        "missing/1": _series(labels, {1000: 2.0}),
+    }
+    rts = _FakeRTS(existing={"exists/1": labels})
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert (errors, inserts) == (0, 2)
+    writer = rts.executions[1]
+    kinds = [(c[0], c[1]) for c in writer]
+    assert ("create", "missing/1") in kinds
+    assert ("create", "exists/1") not in kinds
+    # matching labels must not trigger a needless TS.ALTER
+    assert ("alter", "exists/1") not in kinds
+
+
+def test_push_alters_when_labels_drifted():
+    tsd = {"k": _series({"arch": "x86_64", "branch": "new"}, {1000: 1.0})}
+    rts = _FakeRTS(existing={"k": {"arch": "x86_64", "branch": "old"}})
+    push_data_to_redistimeseries(rts, tsd)
+    kinds = [(c[0], c[1]) for c in rts.executions[1]]
+    assert ("alter", "k") in kinds
+
+
+def test_push_counts_failed_datapoints_rather_than_reporting_success():
+    tsd = {
+        "good": _series({}, {1000: 1.0}),
+        "bad": _series({}, {1000: 2.0, 2000: 3.0}),
+    }
+    rts = _FakeRTS(failing_adds={"bad"})
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert errors == 2, "both rejected datapoints must be counted"
+    assert inserts == 1
+
+
+def test_push_drops_none_labels_and_qualifies_aarch64_keys():
+    tsd = {
+        "plain/key": _series({"arch": "aarch64", "empty": None}, {1000: 1.0}),
+        "already/aarch64/key": _series({"arch": "aarch64"}, {1000: 1.0}),
+    }
+    rts = _FakeRTS()
+    push_data_to_redistimeseries(rts, tsd)
+    created = {c[1]: c[2]["labels"] for c in rts.executions[1] if c[0] == "create"}
+    assert "plain/key/arch/aarch64" in created, created
+    assert (
+        "already/aarch64/key" in created
+    ), "key already naming the arch must not be rewritten"
+    assert "empty" not in created["plain/key/arch/aarch64"]
+
+
+def test_push_auto_timestamp_sends_star_not_the_value():
+    tsd = {"k": _series({}, {None: 7.5})}
+    rts = _FakeRTS()
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert (errors, inserts) == (0, 1)
+    adds = [c for c in rts.executions[1] if c[0] == "add"]
+    assert adds == [("add", "k", "*", 7.5)], adds
+
+
+def test_push_is_a_noop_without_client_or_data():
+    assert push_data_to_redistimeseries(None, {"k": _series({}, {1: 1.0})}) == (0, 0)
+    assert push_data_to_redistimeseries(_FakeRTS(), None) == (0, 0)
+    rts = _FakeRTS()
+    assert push_data_to_redistimeseries(rts, {}) == (0, 0)
+    assert rts.executions == [], "an empty push must not talk to the database"
+
+
+def _timeout():
+    return redis.exceptions.TimeoutError("Timeout reading from socket")
+
+
+def test_push_timeout_on_probe_is_counted_not_raised():
+    tsd = {"a": _series({}, {1000: 1.0}), "b": _series({}, {1000: 2.0, 2000: 3.0})}
+    rts = _FakeRTS(raise_on_execution={1: _timeout()})
+    assert push_data_to_redistimeseries(rts, tsd) == (3, 0)
+    assert len(rts.executions) == 1, "nothing may be written after a failed probe"
+
+
+def test_push_timeout_on_write_is_counted_not_raised():
+    tsd = {"a": _series({}, {1000: 1.0}), "b": _series({}, {1000: 2.0, 2000: 3.0})}
+    rts = _FakeRTS(raise_on_execution={2: _timeout()})
+    assert push_data_to_redistimeseries(rts, tsd) == (3, 0)
+
+
+def test_push_connection_error_propagates():
+    # An unreachable datasink must reach the caller (and whatever error policy
+    # it has), exactly as it did before the push was pipelined.
+    import pytest
+
+    tsd = {"a": _series({}, {1000: 1.0})}
+    for execution in (1, 2):
+        rts = _FakeRTS(
+            raise_on_execution={
+                execution: redis.exceptions.ConnectionError("Connection reset")
+            }
+        )
+        with pytest.raises(redis.exceptions.ConnectionError):
+            push_data_to_redistimeseries(rts, tsd)
+        assert len(rts.executions) == execution
+
+
+def test_push_connection_refused_propagates_with_real_client():
+    import socket
+
+    import pytest
+
+    # grab a port nobody is listening on
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    rts = redis.Redis(host="127.0.0.1", port=port, socket_connect_timeout=1)
+    with pytest.raises(redis.exceptions.ConnectionError):
+        push_data_to_redistimeseries(rts, {"a": _series({}, {1000: 1.0})})
+
+
+def test_push_skips_non_numeric_values_and_still_writes_the_rest():
+    tsd = {
+        "none": _series({}, {1000: None}),
+        "bool": _series({}, {1000: True}),
+        "obj": _series({}, {1000: object()}),
+        "ok": _series({}, {1000: 1.5}),
+    }
+    rts = _FakeRTS()
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert (errors, inserts) == (3, 1)
+    adds = [c for c in rts.executions[1] if c[0] == "add"]
+    assert adds == [("add", "ok", 1000, 1.5)], adds
+
+
+def test_push_casts_numpy_scalars_instead_of_losing_the_push():
+    import numpy as np
+
+    tsd = {
+        "i64": _series({}, {np.int64(1000): np.int64(7)}),
+        "f64": _series({}, {1000: np.float64(1.5)}),
+        "f32": _series({}, {1000: np.float32(0.5)}),
+        "str": _series({}, {1000: "2.5"}),
+        "nbool": _series({}, {1000: np.bool_(True)}),
+    }
+    rts = _FakeRTS()
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert (errors, inserts) == (1, 4)
+    adds = {c[1]: c[2:] for c in rts.executions[1] if c[0] == "add"}
+    assert adds["i64"] == (1000, 7)
+    assert type(adds["i64"][0]) is int and type(adds["i64"][1]) is int
+    # numpy.float64 is a float subclass that redis-py would repr() as
+    # "np.float64(1.5)"; it must reach the wire as a plain float
+    assert adds["f64"] == (1000, 1.5) and type(adds["f64"][1]) is float
+    assert adds["f32"] == (1000, 0.5) and type(adds["f32"][1]) is float
+    assert adds["str"] == (1000, "2.5")
+    assert "nbool" not in adds
+
+
+def test_push_failed_create_propagates():
+    # Before the push was pipelined, a TS.CREATE failure other than "already
+    # exists" raised out of exporter_create_ts; keep that contract.
+    import pytest
+
+    tsd = {
+        "k": _series({"arch": "x86_64"}, {1000: 1.0}),
+        "other": _series({}, {1000: 2.0}),
+    }
+    rts = _FakeRTS(failing_creates={"k": "TSDB: invalid labels"})
+    with pytest.raises(redis.exceptions.ResponseError, match="invalid labels"):
+        push_data_to_redistimeseries(rts, tsd)
+    # the rest of the pipeline was still sent and answered
+    assert len(rts.executions) == 2
+
+
+def test_push_unexpected_probe_error_propagates():
+    import pytest
+
+    tsd = {"k": _series({}, {1000: 1.0})}
+    rts = _FakeRTS(
+        failing_infos={
+            "k": "WRONGTYPE Operation against a key holding the wrong kind of value"
+        }
+    )
+    with pytest.raises(redis.exceptions.ResponseError, match="WRONGTYPE"):
+        push_data_to_redistimeseries(rts, tsd)
+    assert len(rts.executions) == 1, "nothing may be written after a failed probe"
+
+
+def test_push_create_race_is_benign_and_reconciles_labels():
+    # The key appeared between the probe and the write (a concurrent runner, or
+    # the write pipeline replayed by retry_on_timeout). That is not an error,
+    # but the labels on the existing series still have to be ours.
+    labels = {"arch": "x86_64", "branch": "mine"}
+    tsd = {"k": _series(labels, {1000: 1.0, 2000: 2.0})}
+    rts = _FakeRTS(
+        # what the concurrent creator left behind
+        existing={"k": {"arch": "x86_64", "branch": "theirs"}},
+        # ... which the probe did not see yet
+        failing_infos={"k": "ERR TSDB: the key does not exist"},
+        failing_creates={"k": "ERR TSDB: key already exists"},
+    )
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert (errors, inserts) == (0, 2)
+    assert ("info", "k") in rts.direct_calls
+    assert ("alter", "k", labels) in rts.direct_calls
+    assert rts.existing["k"] == labels
+
+
+def test_push_create_race_with_matching_labels_does_not_alter():
+    labels = {"arch": "x86_64"}
+    tsd = {"k": _series(labels, {1000: 1.0})}
+    rts = _FakeRTS(
+        existing={"k": dict(labels)},
+        failing_infos={"k": "ERR TSDB: the key does not exist"},
+        failing_creates={"k": "ERR TSDB: key already exists"},
+    )
+    assert push_data_to_redistimeseries(rts, tsd) == (0, 1)
+    assert [c[0] for c in rts.direct_calls] == ["info"]
+
+
+def _real_rts_or_skip():
+    import os
+
+    import pytest
+
+    if "RTS_PORT" not in os.environ:
+        pytest.skip("RTS_PORT environment variable not set")
+    rts = redis.Redis(port=os.environ["RTS_PORT"])
+    try:
+        rts.ping()
+    except redis.exceptions.ConnectionError:
+        pytest.skip("Could not connect to Redis")
+    return rts
+
+
+def test_push_real_rts_numpy_values_and_expire():
+    import numpy as np
+
+    rts = _real_rts_or_skip()
+    rts.flushall()
+    tsd = {
+        "np/i64": _series({"metric": "a"}, {1000: np.int64(7), 2000: 8}),
+        "np/f64": _series({"metric": "b"}, {1000: np.float64(1.5)}),
+        "np/bad": _series({"metric": "c"}, {1000: True, 2000: 3.0}),
+    }
+    errors, inserts = push_data_to_redistimeseries(rts, tsd, expire_msecs=60000)
+    assert (errors, inserts) == (1, 4)
+    assert rts.ts().range("np/i64", "-", "+") == [(1000, 7.0), (2000, 8.0)]
+    assert rts.ts().range("np/f64", "-", "+") == [(1000, 1.5)]
+    assert rts.ts().range("np/bad", "-", "+") == [(2000, 3.0)]
+    assert rts.ts().info("np/f64").labels == {"metric": "b"}
+    assert 0 < rts.pttl("np/i64") <= 60000
+    # a second push is idempotent and must not count anything new as an error
+    errors, inserts = push_data_to_redistimeseries(rts, tsd, expire_msecs=60000)
+    assert (errors, inserts) == (1, 4)
+
+
+class _RacingRTS:
+    """Real client that creates the key, with other labels, right after the probe."""
+
+    def __init__(self, real, key, their_labels):
+        self.real = real
+        self.key = key
+        self.their_labels = their_labels
+        self.raced = False
+
+    def ts(self):
+        outer = self
+        real_ts = self.real.ts()
+
+        class _NS:
+            def pipeline(self, transaction=True):
+                pipe = real_ts.pipeline(transaction=transaction)
+                if not outer.raced:
+                    original_execute = pipe.execute
+
+                    def execute(raise_on_error=True):
+                        result = original_execute(raise_on_error=raise_on_error)
+                        outer.raced = True
+                        outer.real.ts().create(outer.key, labels=outer.their_labels)
+                        return result
+
+                    pipe.execute = execute
+                return pipe
+
+            def info(self, key):
+                return real_ts.info(key)
+
+            def alter(self, key, **kwargs):
+                return real_ts.alter(key, **kwargs)
+
+        return _NS()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def test_push_real_rts_create_race_reconciles_labels():
+    rts = _real_rts_or_skip()
+    rts.flushall()
+    labels = {"branch": "mine", "metric": "x"}
+    tsd = {"race/k": _series(labels, {1000: 1.0})}
+    racing = _RacingRTS(rts, "race/k", {"branch": "theirs"})
+    errors, inserts = push_data_to_redistimeseries(racing, tsd)
+    assert racing.raced
+    assert (errors, inserts) == (0, 1)
+    assert rts.ts().info("race/k").labels == labels
+    assert rts.ts().range("race/k", "-", "+") == [(1000, 1.0)]
+
+
+def test_push_real_rts_wrongtype_propagates():
+    import pytest
+
+    rts = _real_rts_or_skip()
+    rts.flushall()
+    rts.set("plain/string", "x")
+    with pytest.raises(redis.exceptions.ResponseError):
+        push_data_to_redistimeseries(rts, {"plain/string": _series({}, {1000: 1.0})})
