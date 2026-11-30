@@ -5,6 +5,7 @@
 #
 
 import configparser
+import contextlib
 import logging
 import numbers
 import os
@@ -14,7 +15,6 @@ import threading
 import time
 import git
 import paramiko
-import pysftp
 import redis
 from git import Repo
 from jsonpath_ng import parse
@@ -136,31 +136,22 @@ def copy_file_to_remote_setup(
         )
     )
     if os.path.exists(full_local_path):
-        cnopts = pysftp.CnOpts()
-        cnopts.hostkeys = None
-        srv = pysftp.Connection(
-            host=server_public_ip,
-            username=username,
-            private_key=private_key,
-            cnopts=cnopts,
-            port=port,
-        )
-        if srv.exists(remote_file):
-            print(f"Remote file {remote_file} already exists. Skipping the copy.")
-        else:
-            uploaded_file = srv.put(
-                full_local_path, remote_file, callback=view_bar_simple
+        with open_remote_sftp(server_public_ip, username, private_key, port) as srv:
+            if remote_file_exists(srv, remote_file):
+                print(f"Remote file {remote_file} already exists. Skipping the copy.")
+            else:
+                uploaded_file = srv.put(
+                    full_local_path, remote_file, callback=view_bar_simple
+                )
+                print(f"File uploaded to: {uploaded_file}")
+            logging.info(
+                "Finished Copying file {} to remote server {} ".format(
+                    full_local_path, remote_file
+                )
             )
-            print(f"File uploaded to: {uploaded_file}")
-        logging.info(
-            "Finished Copying file {} to remote server {} ".format(
-                full_local_path, remote_file
-            )
-        )
-        file_info = srv.stat(remote_file)
-        print(f"Remote file size: {file_info.st_size} bytes")
-        print(f"Remote file permissions: {oct(file_info.st_mode)[-3:]}")
-        srv.close()
+            file_info = srv.stat(remote_file)
+            print(f"Remote file size: {file_info.st_size} bytes")
+            print(f"Remote file permissions: {oct(file_info.st_mode)[-3:]}")
         res = True
     else:
         if continue_on_module_check_error:
@@ -187,6 +178,7 @@ def fetch_file_from_remote_setup(
     local_file,
     remote_file,
     max_retries=SSH_FETCH_MAX_RETRIES,
+    port=22,
 ):
     """Fetch a file from a remote server over SFTP.
 
@@ -195,26 +187,20 @@ def fetch_file_from_remote_setup(
     on "Error reading SSH protocol banner" seconds after its own benchmark
     tool had exited successfully). Retries with exponential backoff on
     TRANSIENT_SSH_ERRORS before giving up, mirroring the backoff pattern
-    already used for keyspace-check retries in run/common.py.
+    already used for keyspace-check retries in run/common.py. Each attempt
+    opens a new SSH connection to `port`, so callers on a non-default SSH
+    port must pass the same port they use for remote commands.
     """
     logging.info(
         "Retrieving remote file {} from remote server {} ".format(
             remote_file, server_public_ip
         )
     )
-    cnopts = pysftp.CnOpts()
-    cnopts.hostkeys = None
     attempt = 0
     while True:
         try:
-            srv = pysftp.Connection(
-                host=server_public_ip,
-                username=username,
-                private_key=private_key,
-                cnopts=cnopts,
-            )
-            srv.get(remote_file, local_file, callback=view_bar_simple)
-            srv.close()
+            with open_remote_sftp(server_public_ip, username, private_key, port) as srv:
+                srv.get(remote_file, local_file, callback=view_bar_simple)
             break
         except TRANSIENT_SSH_ERRORS as e:
             if attempt >= max_retries:
@@ -242,6 +228,44 @@ def fetch_file_from_remote_setup(
             remote_file, server_public_ip
         )
     )
+
+
+@contextlib.contextmanager
+def open_remote_sftp(server_public_ip, username, private_key, port=22):
+    """Yield a paramiko SFTPClient over a fresh SSH connection.
+
+    Replaces pysftp, which is unmaintained and imports paramiko.DSSKey
+    (removed in paramiko 4.0). The connection goes through
+    connect_remote_ssh so host key handling (not verified) and key loading
+    (RSA only) match the SSH command path. Connection retries are disabled
+    here: callers that retry (fetch_file_from_remote_setup) wrap the whole
+    connect + transfer, so retrying the connect as well would multiply the
+    number of attempts. Both the SFTP channel and the SSH client are always
+    closed, also when the transfer fails.
+    """
+    ssh_client = connect_remote_ssh(
+        port, private_key, server_public_ip, username, max_retries=0
+    )
+    try:
+        sftp = ssh_client.open_sftp()
+        try:
+            yield sftp
+        finally:
+            sftp.close()
+    finally:
+        ssh_client.close()
+
+
+def remote_file_exists(sftp, remote_path):
+    """Return whether remote_path exists, as pysftp.Connection.exists did.
+
+    Any IOError (missing file, permission denied) is reported as False.
+    """
+    try:
+        sftp.stat(remote_path)
+    except IOError:
+        return False
+    return True
 
 
 def execute_remote_commands(
@@ -370,11 +394,14 @@ def connect_remote_ssh(
         except TRANSIENT_SSH_ERRORS as e:
             c.close()
             if attempt >= max_retries:
-                logging.error(
-                    "Giving up connecting to remote server {} after {} attempts: {}".format(
-                        server_public_ip, attempt + 1, e
+                # max_retries=0 means the caller owns the retry policy
+                # (see open_remote_sftp); don't log a misleading give-up.
+                if max_retries > 0:
+                    logging.error(
+                        "Giving up connecting to remote server {} after {} attempts: {}".format(
+                            server_public_ip, attempt + 1, e
+                        )
                     )
-                )
                 raise
             logging.warning(
                 "Transient error connecting to remote server {} (attempt {}/{}): {}. "

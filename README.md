@@ -35,7 +35,12 @@ immediately and only pay the backoff (31 seconds). Only opening the connection i
 retried, before any remote command runs, so setup steps and benchmark
 measurements are never replayed. Authentication errors are not retried.
 Fetching result files retries transient SSH/SFTP errors the same way, up to
-`SSH_FETCH_MAX_RETRIES` times (default 3).
+`SSH_FETCH_MAX_RETRIES` times (default 3), reconnecting on each attempt.
+Uploading files over SFTP is not retried.
+
+SSH uses paramiko 5, which only signs with SHA-2 RSA signatures
+(`rsa-sha2-256`/`rsa-sha2-512`) and SHA-2 key exchanges, so remote hosts
+need OpenSSH 7.2 or newer. The private key must be an RSA key.
 
 ## Installation
 
