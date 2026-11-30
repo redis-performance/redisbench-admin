@@ -979,15 +979,17 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
 
     * returns (datapoint_errors, datapoint_inserts).
     * a socket timeout is logged and counted, not raised; every datapoint of
-      the failed pipeline counts as an error.
+      the failed pipeline counts as an error. Unlike the single commands of
+      the old loop, a pipeline is not retried on timeout: redis-py (4.x) only
+      replays single commands under retry_on_timeout.
     * datasink-level failures -- ConnectionError and anything else execute()
       raises that is not a timeout -- propagate, so the caller decides whether
       the run fails.
     * a failed TS.INFO (other than "key does not exist"), TS.CREATE (other than
       "already exists"), TS.ALTER or PEXPIRE is raised, after the datapoints of
       the same pipeline have been counted and logged.
-    * a TS.CREATE answered with "already exists" (a concurrent runner, or the
-      pipeline replayed by retry_on_timeout) is benign: the labels of that
+    * a TS.CREATE answered with "already exists" (a concurrent runner created
+      the series between the two round trips) is benign: the labels of that
       series are reconciled with TS.INFO/TS.ALTER, as the old code did.
     * a rejected or unencodable datapoint costs only that datapoint.
     """
@@ -1158,7 +1160,7 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
 
     # Benign create race: the key exists, but maybe not with our labels. Same
     # reconciliation the old "already exists" handler ran; costs a round trip
-    # per raced series, which only happens on a race or a replayed pipeline.
+    # per raced series, which only happens when another runner raced us.
     for timeseries_name, time_series in raced_creates:
         check_rts_labels(rts, time_series, timeseries_name)
 
