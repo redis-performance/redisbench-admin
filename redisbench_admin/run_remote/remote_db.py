@@ -5,7 +5,6 @@
 #
 import datetime
 import logging
-import os
 import redis
 
 from redisbench_admin.environments.oss_cluster import setup_redis_cluster_from_conns
@@ -37,7 +36,10 @@ from redisbench_admin.utils.remote import (
     check_dataset_remote_requirements,
     get_run_full_filename,
 )
-from redisbench_admin.utils.utils import setup_search_clusterset
+from redisbench_admin.utils.utils import (
+    setup_search_clusterset,
+    search_create_before_load,
+)
 
 
 def remote_tmpdir_prune(
@@ -133,6 +135,9 @@ def remote_db_spin(
     ) = extract_redis_dbconfig_parameters(benchmark_config, "dbconfig")
 
     full_logfiles = []
+    # on SEARCH_CLUSTERSET the pre steps run before the data load, so no index
+    # build is timed and this stays empty
+    index_measurements = {}
     cluster_enabled = False
     if setup_type == "oss-cluster":
         cluster_enabled = True
@@ -318,13 +323,16 @@ def remote_db_spin(
         )
         for redis_conn in redis_conns:
             redis_conn.flushall()
-    # Run pre-steps before data loading when SEARCH_CLUSTERSET is set
-    if "SEARCH_CLUSTERSET" in os.environ:
+    # Run pre-steps before data loading when SEARCH_CREATE_BEFORE_LOAD is enabled
+    create_before_load = search_create_before_load(benchmark_config)
+    if create_before_load:
         logging.info(
-            "SEARCH_CLUSTERSET is set. Running run_redis_pre_steps for each shard before data loading"
+            "SEARCH_CREATE_BEFORE_LOAD is enabled. Running run_redis_pre_steps for each shard before data loading"
         )
         for conn in redis_conns:
-            artifact_version = run_redis_pre_steps(
+            # the indices are created here, before the data load, so there is no
+            # background index build to time
+            artifact_version, _ = run_redis_pre_steps(
                 benchmark_config, conn, required_modules
             )
     logging.info("Starting dataset loading...")
@@ -443,9 +451,9 @@ def remote_db_spin(
         ignore_keyspace_errors,
         keyspace_check_timeout,
     )
-    # Only run pre_steps here if SEARCH_CLUSTERSET is not set (otherwise it was already run before data loading)
-    if "SEARCH_CLUSTERSET" not in os.environ:
-        artifact_version = run_redis_pre_steps(
+    # Only run pre_steps here if create-before-load is disabled (otherwise it was already run before data loading)
+    if not create_before_load:
+        artifact_version, index_measurements = run_redis_pre_steps(
             benchmark_config, redis_conns[0], required_modules
         )
     return (
@@ -457,6 +465,7 @@ def remote_db_spin(
         return_code,
         server_plaintext_port,
         ssh_tunnel,
+        index_measurements,
     )
 
 

@@ -160,6 +160,102 @@ def generate_common_server_args(
     return command
 
 
+# Values that explicitly disable a boolean env var. Any other non-empty value
+# enables it, keeping the "setting the var turns it on" convention used by the
+# other env vars in this module.
+FALSY_ENV_VALUES = {"", "0", "false", "no", "n", "off"}
+
+
+def env_flag(var_name):
+    """Tri-state read of a boolean environment variable.
+
+    Returns None when the var is unset so callers can tell "the user did not
+    express an opinion" apart from "the user explicitly disabled this".
+    """
+    value = os.getenv(var_name)
+    if value is None:
+        return None
+    return value.strip().lower() not in FALSY_ENV_VALUES
+
+
+REDACTED = "***"
+# password flags used by the benchmark tools (memtier/redis-benchmark -a,
+# memtier --authenticate, ftsb --a, ycsb -p redis.password=) and redis:// URIs
+_PASSWORD_FLAG_RE = re.compile(
+    r"(?<!\S)(-a|--a|--authenticate|--pass|--password)(=|\s+)(\S+)"
+)
+_PASSWORD_PROPERTY_RE = re.compile(r"(redis\.password=)(\S+)")
+_URI_CREDENTIALS_RE = re.compile(r"(rediss?://[^:/@\s]*:)([^@\s]+)(@)")
+
+
+def redact_command(command, redis_password=None):
+    """Return a loggable copy of a benchmark command with credentials masked.
+
+    Accepts a command string or argument list, so callers can keep logging the
+    full command for debugging without leaking passwords.
+    """
+    if isinstance(command, (list, tuple)):
+        redacted = []
+        mask_next = False
+        for arg in command:
+            arg = str(arg)
+            if mask_next:
+                redacted.append(REDACTED)
+                mask_next = False
+                continue
+            if arg in ("-a", "--a", "--authenticate", "--pass", "--password"):
+                mask_next = True
+            redacted.append(redact_command(arg, redis_password))
+        return redacted
+    if command is None:
+        return None
+    command = str(command)
+    if redis_password:
+        command = command.replace(str(redis_password), REDACTED)
+    command = _PASSWORD_FLAG_RE.sub(r"\1\2{}".format(REDACTED), command)
+    command = _PASSWORD_PROPERTY_RE.sub(r"\1{}".format(REDACTED), command)
+    command = _URI_CREDENTIALS_RE.sub(r"\1{}\3".format(REDACTED), command)
+    return command
+
+
+def _dbconfig_value(benchmark_config, key, dbconfig_keyname="dbconfig"):
+    """Read a scalar out of dbconfig, in either the dict or legacy list form."""
+    if benchmark_config is None or dbconfig_keyname not in benchmark_config:
+        return None
+    dbconfig = benchmark_config[dbconfig_keyname]
+    if isinstance(dbconfig, dict):
+        return dbconfig.get(key)
+    if isinstance(dbconfig, list):
+        for entry in dbconfig:
+            if isinstance(entry, dict) and key in entry:
+                return entry[key]
+    return None
+
+
+def search_create_before_load(benchmark_config=None):
+    """Whether dbconfig init_commands (FT.CREATE) run before the dataset loads.
+
+    When True the index is created on an empty keyspace and the loader indexes
+    incrementally as it writes; when False the data is loaded first and the
+    index backfills afterwards.
+
+    Precedence: an explicit `dbconfig.create_before_load` in the benchmark yml
+    wins first -- a benchmark's own ordering requirement shouldn't depend on
+    how the CI job that happens to run it is wired. Otherwise
+    SEARCH_CREATE_BEFORE_LOAD decides it. If that var is unset too we fall back
+    to the presence of SEARCH_CLUSTERSET, which used to be the only thing
+    driving this ordering, so existing SEARCH_CLUSTERSET runs are unaffected.
+    Setting SEARCH_CREATE_BEFORE_LOAD=0 opts out even under SEARCH_CLUSTERSET.
+    """
+    yaml_value = _dbconfig_value(benchmark_config, "create_before_load")
+    if yaml_value is not None:
+        return bool(yaml_value)
+    explicit = env_flag("SEARCH_CREATE_BEFORE_LOAD")
+    if explicit is not None:
+        return explicit
+    return os.getenv("SEARCH_CLUSTERSET") is not None
+
+
 def setup_search_clusterset(
     redis_conns, host="127.0.0.1", start_port=6379, password=None
 ):

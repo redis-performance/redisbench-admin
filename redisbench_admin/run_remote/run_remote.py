@@ -10,10 +10,11 @@ import traceback
 import redis
 import pytablewriter
 from pytablewriter import MarkdownTableWriter
-import redisbench_admin.run.metrics
+import redisbench_admin
 from redisbench_admin.profilers.perf import PERF_CALLGRAPH_MODE
 from redisbench_admin.run.metrics import (
-    from_info_to_overall_shard_cpu,
+    CPU_USAGE_SUMMARY_METRIC_NAMES,
+    collect_info_metrics,
     collect_redis_metrics,
     collect_search_and_bigredis_metrics,
 )
@@ -486,10 +487,11 @@ def run_remote_command_logic(args, project_name, project_version):
 
                 # Check if we have a shared environment from a previous benchmark type
                 env_key = (dataset_name, setup_name)
-                if reuse_mixed and env_key in shared_env:
-                    setup_details["env"] = shared_env[env_key]
-                    # Remove from shared_env so it gets torn down after we're done
-                    del shared_env[env_key]
+                inherited_env = take_shared_env_for_cross_type_reuse(
+                    benchmark_type, reuse_mixed, shared_env, env_key
+                )
+                if inherited_env is not None:
+                    setup_details["env"] = inherited_env
                     logging.info(
                         f"Reusing shared environment for dataset '{dataset_name}' and setup '{setup_name}'"
                     )
@@ -661,6 +663,10 @@ def run_remote_command_logic(args, project_name, project_version):
                                         "Starting common steps to cluster and standalone..."
                                     )
                                     full_logfiles = []
+                                    # empty means no index build was timed: either
+                                    # the env is reused below, so there was no db
+                                    # spin up, or nothing was indexing during it
+                                    index_measurements = {}
                                     if setup_details.get("env", None) is None:
                                         if skip_remote_db_setup is False:
                                             # ensure /tmp folder is free of benchmark data from previous runs
@@ -685,6 +691,7 @@ def run_remote_command_logic(args, project_name, project_version):
                                             return_code,
                                             server_plaintext_port,
                                             ssh_tunnel,
+                                            index_measurements,
                                         ) = remote_db_spin(
                                             allowed_tools,
                                             benchmark_config,
@@ -743,7 +750,9 @@ def run_remote_command_logic(args, project_name, project_version):
                                                 else []
                                             ),
                                         )
-                                        if benchmark_type == "read-only" or reuse_mixed:
+                                        if should_keep_env_for_reuse(
+                                            benchmark_type, reuse_mixed
+                                        ):
                                             ro_benchmark_set(
                                                 artifact_version,
                                                 cluster_enabled,
@@ -1045,6 +1054,7 @@ def run_remote_command_logic(args, project_name, project_version):
                                         True,
                                         redis_password,
                                         architecture,
+                                        index_measurements,
                                     )
 
                                     # --- parca-agent per-test label cleanup ---
@@ -1128,25 +1138,46 @@ def run_remote_command_logic(args, project_name, project_version):
                                                 )
                                             )
 
-                                    total_shards_cpu_usage = None
-                                    if skip_remote_db_setup is False:
-                                        (
-                                            total_shards_cpu_usage,
-                                            cpu_usage_map,
-                                        ) = from_info_to_overall_shard_cpu(
-                                            redisbench_admin.run.metrics.BENCHMARK_CPU_STATS_GLOBAL
+                                    # remote_client already calculated and stored
+                                    # the CPU summary in the report. Reuse that
+                                    # exact result for logging and RedisTimeSeries
+                                    # instead of independently calculating it again.
+                                    measurements = {}
+                                    if type(results_dict) == dict:
+                                        measurements = results_dict.get(
+                                            "Measurements", {}
                                         )
-                                    if total_shards_cpu_usage is None:
-                                        total_shards_cpu_usage_str = "n/a"
+                                    if type(measurements) != dict:
+                                        measurements = {}
+                                    cpu_usage_summary = {
+                                        name: measurements[name]
+                                        for name in CPU_USAGE_SUMMARY_METRIC_NAMES
+                                        if name in measurements
+                                    }
+                                    if not cpu_usage_summary:
+                                        logging.info("Total CPU usage (n/a)")
                                     else:
-                                        total_shards_cpu_usage_str = "{:.3f}".format(
-                                            total_shards_cpu_usage
+                                        logging.info(
+                                            "Total CPU usage ({:.3f} %)".format(
+                                                cpu_usage_summary[
+                                                    CPU_USAGE_SUMMARY_METRIC_NAMES[0]
+                                                ]
+                                            )
                                         )
-                                    logging.info(
-                                        "Total CPU usage ({} %)".format(
-                                            total_shards_cpu_usage_str
+                                        logging.info(
+                                            "CPU usage summary: {}".format(
+                                                cpu_usage_summary
+                                            )
                                         )
+
+                                    info_metrics = collect_info_metrics(
+                                        redis_conns,
+                                        benchmark_config.get("info_metrics"),
                                     )
+                                    if info_metrics:
+                                        logging.info(
+                                            "INFO metrics: {}".format(info_metrics)
+                                        )
 
                                     if remote_run_result is False:
                                         db_error_artifacts(
@@ -1261,10 +1292,12 @@ def run_remote_command_logic(args, project_name, project_version):
                                                         ]
                                                     },
                                                 )
-                                                if total_shards_cpu_usage is not None:
-                                                    overall_end_time_metrics[
-                                                        "total_shards_used_cpu_pct"
-                                                    ] = total_shards_cpu_usage
+                                                overall_end_time_metrics.update(
+                                                    cpu_usage_summary
+                                                )
+                                                overall_end_time_metrics.update(
+                                                    info_metrics
+                                                )
                                                 expire_ms = 7 * 24 * 60 * 60 * 1000
                                                 export_redis_metrics(
                                                     artifact_version,
@@ -1541,7 +1574,7 @@ def run_remote_command_logic(args, project_name, project_version):
                                             setup_name,
                                             setup_type,
                                             test_name,
-                                            total_shards_cpu_usage,
+                                            cpu_usage_summary,
                                         )
                                     client_artifacts.append(local_bench_fname)
                                     client_artifacts.extend(client_output_artifacts)
@@ -1989,6 +2022,36 @@ def ro_benchmark_reuse(
         pids_match,
         remote_temporary_dir,
     )
+
+
+def should_keep_env_for_reuse(benchmark_type, reuse_mixed):
+    """Whether the env spun up for this benchmark should be kept alive for a
+    later benchmark: read-only envs are reused by the next read-only test in
+    the group, and mixed envs (with `reuse_mixed=True`) are handed off to a
+    subsequent read-only group.
+
+    Any other type (e.g. write-only) must be torn down after each test: the
+    next test would otherwise be routed through `ro_benchmark_reuse`, which
+    asserts `benchmark_type == "read-only"`.
+    """
+    if benchmark_type == "read-only":
+        return True
+    return benchmark_type == "mixed" and reuse_mixed
+
+
+def take_shared_env_for_cross_type_reuse(
+    benchmark_type, reuse_mixed, shared_env, env_key
+):
+    """Pop and return the env published by `save_env_for_cross_type_reuse`
+    for `env_key` if this benchmark type may inherit it, else None.
+
+    Only read-only groups may inherit, for the same `ro_benchmark_reuse`
+    reason as in `should_keep_env_for_reuse`. A group that does not inherit
+    spins up fresh, and that spin-up kills the leftover Redis.
+    """
+    if not reuse_mixed or benchmark_type != "read-only":
+        return None
+    return shared_env.pop(env_key, None)
 
 
 def save_env_for_cross_type_reuse(

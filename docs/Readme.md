@@ -63,6 +63,219 @@ exporter:
 
 ```
 
+## CPU consumption
+
+Local and remote benchmark reports include the Redis server CPU consumed while
+the client workload ran. The value is stored under `Measurements` in the JSON
+result artifact:
+
+```json
+{
+  "Measurements": {
+    "total_shards_used_cpu_pct": 250.0,
+    "shards_count": 4,
+    "shards_cpu_usage_min_pct": 40.0,
+    "shards_cpu_usage_max_pct": 90.0,
+    "shards_cpu_usage_avg_pct": 62.5,
+    "shards_cpu_usage_median_pct": 60.0
+  }
+}
+```
+
+Each shard is represented by the 75th percentile of its CPU usage intervals
+sampled from Redis `INFO`. The report preserves `total_shards_used_cpu_pct`, the
+sum of those per-shard values, and adds their minimum, maximum, average, and
+median to show the distribution across shards. `shards_count` is the number of
+shards that contributed a valid p75 CPU value to those calculations. The total
+can exceed 100% on a multi-shard deployment; each distribution metric describes
+one shard and can also exceed 100% when a Redis process uses multiple CPU cores.
+A report omits the measurements when the run is too short to produce two
+samples. Remote benchmarks also report them when they reuse an existing
+environment because the sampler is reset independently before every benchmark.
+Benchmark definitions can export or compare them through JSONPath like other
+result metrics:
+
+```yml
+exporter:
+  redistimeseries:
+    metrics:
+      - "$.Measurements.total_shards_used_cpu_pct"
+      - "$.Measurements.shards_count"
+      - "$.Measurements.shards_cpu_usage_min_pct"
+      - "$.Measurements.shards_cpu_usage_max_pct"
+      - "$.Measurements.shards_cpu_usage_avg_pct"
+      - "$.Measurements.shards_cpu_usage_median_pct"
+  comparison:
+    metrics:
+      - "$.Measurements.shards_cpu_usage_max_pct"
+    mode: lower-better
+```
+
+## Concurrent background client
+
+A benchmark can run a second benchmark client alongside its primary client by
+defining `background_clientconfig`. Supported background tools are
+`memtier_benchmark` and `redis-benchmark` (they must also be in the configured
+allowed-tools list); tools that require a results file, such as `ftsb_*` or
+`tsbs_*`, are rejected. The primary client's result is the benchmark report and the
+only source for KPIs. The background client does not produce, transfer, or
+post-process a report, and its normal output is discarded to minimize overhead.
+
+Both clients are part of one benchmark run: a non-zero exit status from either
+client fails the run. The background client starts first and both processes
+then run concurrently.
+
+The background workload must be bounded and configured to finish within the
+primary client's expected duration. The runner waits for both clients, so a
+background workload that outlives the primary extends CPU collection and the
+reported client-tool duration. A warning is logged when the primary finishes
+first. If the primary fails, the background client is terminated immediately.
+
+For example, this runs a fixed number of HSET operations at a controlled rate
+while measuring only the time-limited query workload:
+
+```yml
+clientconfig:
+  benchmark_type: mixed
+  tool: memtier_benchmark
+  arguments: "--test-time 180 -c 16 -t 4 --command 'FT.SEARCH idx ...'"
+
+background_clientconfig:
+  tool: memtier_benchmark
+  arguments: "-c 1 -t 1 --requests 99875 --rate-limiting 555 --command 'HSET __key__ update_date_ts 1450000000'"
+```
+
+`benchmark_type: mixed` describes the dataset lifecycle: the benchmark mutates
+the dataset and therefore must not be treated as read-only for environment
+reuse. It is independent of whether one client mixes several commands or two
+separate clients generate the read and write traffic.
+
+## Secondary index build time (`Measurements.index_time_secs`)
+
+Before handing over to the client tool, the runners always block until every
+RediSearch secondary index reports `indexing: 0`, so that no benchmark ever runs
+against a half built index. That wait is now timed, and the duration is recorded
+as `index_time_secs` / `index_time_ms` under `Measurements` on the benchmark
+results, reachable from the `exporter` and `comparison` sections via jsonpath
+like any client tool metric:
+
+```yml
+exporter:
+  redistimeseries:
+    metrics:
+      - "$.Measurements.index_time_secs"
+  comparison:
+    metrics:
+      - "$.Measurements.index_time_secs"
+    mode: lower-better
+    baseline-branch: master
+```
+
+What decides whether the number is meaningful is *when* the index gets created
+relative to the documents:
+
+- **documents first, index second** -- `FT.CREATE` in `dbconfig.init_commands`
+  with the documents coming from the `dbconfig` preload tool ( the dominant
+  pattern in the RediSearch specs ) or from `dbconfig.dataset` ( rdb ). Both run
+  before the `init_commands`, so RediSearch registers a background scan and
+  `index_time_secs` is its wall clock time. Pair it with `check.keyspacelen`,
+  which runs in between, to enforce the ordering. See
+  [tests/test_data/search-background-indexing.yml](../tests/test_data/search-background-indexing.yml).
+- **index first, documents second** -- the documents are ingested by the
+  `clientconfig` tool, or `SEARCH_CLUSTERSET` / `SEARCH_CREATE_BEFORE_LOAD` says
+  to run `init_commands` before the data load. RediSearch registers no scan at
+  all when the keyspace is empty, indexing happens inline with the writes, and
+  **no measurement is recorded**: the metric is absent rather than 0, so a
+  benchmark that does not build an index in the background produces no
+  datapoint instead of a misleading one.
+
+The ordering is normally an environment decision ( `SEARCH_CREATE_BEFORE_LOAD`,
+falling back to whether `SEARCH_CLUSTERSET` is set at all -- see
+[`search_create_before_load`](../redisbench_admin/utils/utils.py) ), since it's
+usually the same for every benchmark a given CI job runs. A benchmark that
+needs the opposite ordering from the job running it can override this
+explicitly with `dbconfig.create_before_load` ( `true` / `false` ), which takes
+precedence over both env vars -- a benchmark's own requirement shouldn't depend
+on how the job invoking it happens to be wired:
+
+```yml
+dbconfig:
+  - create_before_load: false
+  - tool: ftsb_redisearch
+  # ...
+```
+
+Strictly, an absent measurement means *no index build outlived the first
+`FT.INFO` round trip*, which is the same thing in practice but not identical: a
+genuine background scan over a tiny keyspace can finish before the first poll and
+be reported the same way as the index-first case.
+
+Notes:
+
+- `FT.INFO` is polled once per second while indexing is in progress, overridable
+  with `SEARCH_INDEXING_POLL_INTERVAL_SECS`, or per benchmark with
+  `dbconfig.indexing_poll_interval_secs` ( takes precedence over the env var, same
+  as `create_before_load` above ):
+
+  ```yml
+  dbconfig:
+    - indexing_poll_interval_secs: 0.1
+    - tool: ftsb_redisearch
+    # ...
+  ```
+
+  Kept coarse on purpose: `FT.INFO` takes the spec lock, and polling harder would
+  perturb the thing being measured. The recorded duration runs until the first
+  poll that observes `indexing: 0`, so it is an upper bound quantised to that
+  interval -- a benchmark whose build is only a second or two long may need a
+  tighter interval to get a meaningful measurement at all.
+- the clock starts when the `init_commands` return, not at the `FT.CREATE` itself.
+  With the index created by the last init command those are the same instant; with
+  further commands after it, their duration lands outside the measurement.
+- the wait is bounded by `SEARCH_INDEXING_TIMEOUT_SECS` ( 3 hours by default, far
+  above any real build so that it only catches a genuine hang ) and raises when
+  exceeded, naming the index and its last observed `indexing` value.
+  A value that cannot be read as a number is treated as still indexing rather
+  than as done, so an unexpected reply surfaces as that timeout instead of a
+  bogus fast measurement.
+- the wait covers every index returned by `FT._LIST`, so with more than one
+  index the duration is until the last one finished.
+- only `redis_conns[0]` is polled. On `oss-cluster` that is enough because
+  `FT.INFO` is served by the coordinator, which aggregates `indexing` as a sum
+  across shards ( `InfoField_WholeSum` in `src/coord/info_command.c` ), so
+  `indexing: 0` means every shard finished. This single-connection behaviour
+  predates the measurement.
+- the measurement is only taken when the db is spun up. A test that reuses the
+  environment of a previous test records none.
+- this is a measurement, not a gate. Nothing here fails a run.
+
+## Extra INFO fields at the end of the run (`info_metrics`)
+
+A benchmark can ask for Redis `INFO` fields that are not collected by default, for
+example a RediSearch counter that explains a result. After the benchmark completes the
+runners read them once, log them as `INFO metrics: {...}`, and export them with the
+other end of run metrics (`used_memory`, the CPU summary) to RedisTimeSeries.
+
+```yml
+info_metrics:
+  - section: search_vector_index
+    fields:
+      - search_hnsw_direct_main_thread_insertions
+      - search_tiered_index_frontend_buffer_size
+```
+
+- `section` is the `INFO` section as the server reports it. A module prefixes both its
+  sections and its fields with its name, as in `INFO search_vector_index`.
+- The metric name is `<section>_<field>`, and numeric scalar values are summed across
+  shards (a dict-valued field is flattened per shard instead, as for the other INFO
+  metrics).
+- Only numeric fields are collected. A section or field the server does not report is
+  left out, and a malformed entry, a value that is not a list, or an error while reading `INFO` is
+  logged as a warning, so this never fails a run. If one shard of a cluster fails to
+  answer, the values of the other shards are still reported.
+- The values are read after the client tool finished, so they describe the whole run
+  (counters accumulate from the start of the server).
+
 # Running benchmarks
 
 The benchmark automation currently allows running benchmarks in various environments:
