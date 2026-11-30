@@ -537,6 +537,75 @@ def test_prepare_timeseries_dict_with_aarch64_arch_segregates_keys():
         assert ts["labels"]["arch"] == "x86_64"
 
 
+def test_prepare_timeseries_dict_running_platform_keys_and_labels():
+    """--running_platform adds a key segment and a `running_platform`
+    label, so runs on different platforms get separate series. Without it,
+    keys and labels must stay exactly as before."""
+    with open("./tests/test_data/common-properties-v0.1.yml", "r") as yml_file:
+        (
+            _,
+            _,
+            default_metrics,
+            exporter_timemetric_path,
+            _,
+            _,
+        ) = process_default_yaml_properties_file(
+            None, None, None, "1.yml", None, yml_file
+        )
+    with open(
+        "./tests/test_data/tsbs-devops-ingestion-scale100-4days.yml", "r"
+    ) as yml_file:
+        benchmark_config = yaml.safe_load(yml_file)
+    with open(
+        "./tests/test_data/tsbs_load_redistimeseries_result.json", "r"
+    ) as json_file:
+        results_dict = json.load(json_file)
+
+    def prepare(**kwargs):
+        timeseries_dict, _, _, _, _ = prepare_timeseries_dict(
+            "1.0.0",
+            benchmark_config,
+            default_metrics,
+            "oss-standalone",
+            "oss",
+            exporter_timemetric_path,
+            results_dict,
+            "test_name",
+            "tf_github_branch",
+            "tf_github_org",
+            "tf_github_repo",
+            "tf_triggering_env",
+            **kwargs,
+        )
+        return timeseries_dict
+
+    legacy = prepare()
+    unset = prepare(running_platform=None)
+    platform = prepare(running_platform="platform1")
+
+    # unset: the same keys and labels as a call that doesn't pass the flag
+    assert unset == legacy
+    by_branch = (
+        "ci.benchmarks.redislabs/by.branch/tf_triggering_env/tf_github_org/"
+        "tf_github_repo/test_name/{}oss/oss-standalone/tf_github_branch/"
+        "Totals.rowRate"
+    )
+    assert by_branch.format("") in unset
+    for _, ts in unset.items():
+        assert "running_platform" not in ts["labels"]
+
+    # set: the platform goes right before the deployment, and in the labels
+    assert by_branch.format("platform1/") in platform
+    assert set(platform) == {
+        k.replace("/test_name/oss/", "/test_name/platform1/oss/") for k in unset
+    }
+    for key, ts in platform.items():
+        legacy_key = key.replace("/test_name/platform1/oss/", "/test_name/oss/")
+        expected_labels = dict(unset[legacy_key]["labels"])
+        expected_labels["running_platform"] = "platform1"
+        assert ts["labels"] == expected_labels
+
+
 def test_exporter_create_ts():
     import os
     import pytest
