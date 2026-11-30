@@ -985,7 +985,7 @@ def run_remote_command_logic(args, project_name, project_version):
                                         )
                                     if parca_agent_active:
                                         try:
-                                            (_, _, _, _, _benchmark_tool, _, _, _) = (
+                                            _, _, _, _, _benchmark_tool, _, _, _ = (
                                                 extract_benchmark_tool_settings(
                                                     benchmark_config, "clientconfig"
                                                 )

@@ -16,7 +16,6 @@ from redisbench_admin.run.redis_benchmark.redis_benchmark import (
 from redisbench_admin.utils.benchmark_config import extract_benchmark_tool_settings
 from redisbench_admin.utils.utils import get_decompressed_filename, decompress_file
 
-
 BENCHMARK_TOOLS_WITH_STDOUT_RESULTS = {"redis-benchmark", "ycsb"}
 
 
@@ -39,7 +38,7 @@ def run_local_benchmark(benchmark_tool, command):
         benchmark_client_process = _start_local_benchmark_client(
             benchmark_tool, command
         )
-        (stdout, sterr) = benchmark_client_process.communicate()
+        stdout, sterr = benchmark_client_process.communicate()
         if sterr:
             logging.critical(
                 "Error while running {}. Error: {}".format(command, sterr.strip())

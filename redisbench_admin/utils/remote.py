@@ -1592,7 +1592,7 @@ def extract_perbranch_timeseries_from_results(
 ):
     break_by_key = "branch"
     break_by_str = "by.{}".format(break_by_key)
-    (branch_time_series_dict, target_tables) = common_timeseries_extraction(
+    branch_time_series_dict, target_tables = common_timeseries_extraction(
         break_by_key,
         break_by_str,
         datapoints_timestamp,
@@ -1634,7 +1634,7 @@ def extract_perhash_timeseries_from_results(
 ):
     break_by_key = "hash"
     break_by_str = "by.{}".format(break_by_key)
-    (hash_time_series_dict, target_tables) = common_timeseries_extraction(
+    hash_time_series_dict, target_tables = common_timeseries_extraction(
         break_by_key,
         break_by_str,
         datapoints_timestamp,

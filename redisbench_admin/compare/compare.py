@@ -2089,7 +2089,7 @@ def check_client_side_latency(
             baseline_client_values = []
             comparison_client_values = []
 
-            (_, baseline_client_median, _) = get_v_pct_change_and_largest_var(
+            _, baseline_client_median, _ = get_v_pct_change_and_largest_var(
                 baseline_client_data,
                 0,
                 0,
@@ -2100,7 +2100,7 @@ def check_client_side_latency(
                 first_n_baseline,
             )
 
-            (_, comparison_client_median, _) = get_v_pct_change_and_largest_var(
+            _, comparison_client_median, _ = get_v_pct_change_and_largest_var(
                 comparison_client_data,
                 0,
                 0,
@@ -2809,7 +2809,7 @@ def check_latency_for_unstable_throughput(
             baseline_latency_values = []
             comparison_latency_values = []
 
-            (_, baseline_latency_median, _) = get_v_pct_change_and_largest_var(
+            _, baseline_latency_median, _ = get_v_pct_change_and_largest_var(
                 baseline_latency_data,
                 0,
                 0,
@@ -2820,7 +2820,7 @@ def check_latency_for_unstable_throughput(
                 first_n_baseline,
             )
 
-            (_, comparison_latency_median, _) = get_v_pct_change_and_largest_var(
+            _, comparison_latency_median, _ = get_v_pct_change_and_largest_var(
                 comparison_latency_data,
                 0,
                 0,

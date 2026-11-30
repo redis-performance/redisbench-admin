@@ -12,7 +12,6 @@ import redis
 
 from redisbench_admin.grafana_api.app import create_app
 
-
 LOG_LEVEL = logging.DEBUG
 if os.getenv("VERBOSE", "0") == "0":
     LOG_LEVEL = logging.INFO

@@ -211,7 +211,7 @@ def memtier_benchmark_ensure_min_version_local(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    (stdout, sterr) = benchmark_client_process.communicate()
+    stdout, sterr = benchmark_client_process.communicate()
     ensure_memtier_benchmark_version_from_input(
         benchmark_min_tool_version,
         benchmark_min_tool_version_major,
