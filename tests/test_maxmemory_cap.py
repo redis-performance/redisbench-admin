@@ -207,9 +207,7 @@ def test_apply_splits_the_host_budget_across_every_shard():
 
 def test_apply_split_on_a_small_host():
     conns = [FakeRedis(total_system_memory=8 * GIB, port=p) for p in range(4)]
-    assert apply_maxmemory_cap(conns, {"dbconfig": {"maxmemory_pct": 50}}) == [
-        GIB
-    ] * 4
+    assert apply_maxmemory_cap(conns, {"dbconfig": {"maxmemory_pct": 50}}) == [GIB] * 4
 
 
 def test_apply_never_raises_an_existing_lower_maxmemory(caplog):
@@ -247,9 +245,7 @@ def test_apply_never_sends_maxmemory_zero():
     # 1% of 1 KiB split across 20 shards rounds down to 0, which Redis would
     # read as "no limit"
     conns = [FakeRedis(total_system_memory=1024, port=p) for p in range(20)]
-    assert apply_maxmemory_cap(conns, {"dbconfig": {"maxmemory_pct": 1}}) == [
-        None
-    ] * 20
+    assert apply_maxmemory_cap(conns, {"dbconfig": {"maxmemory_pct": 1}}) == [None] * 20
     assert all(c.config_set_calls == [] for c in conns)
 
 
@@ -459,9 +455,7 @@ def test_remote_applies_cli_cap_to_every_shard_before_load_and_pre_steps(
     # the CLI value (50) wins over the spec (90): 48 GiB host budget
     per_shard = 48 * GIB // shard_count
     assert len(conns) == shard_count
-    assert events[:shard_count] == [
-        ("config_set", port, per_shard) for port in conns
-    ]
+    assert events[:shard_count] == [("config_set", port, per_shard) for port in conns]
     assert ("dataset_load", None) in events
     assert len([e for e in events if e[0] == "pre_steps"]) == (
         shard_count if create_before_load else 1
@@ -474,7 +468,9 @@ def test_remote_without_opt_in_sends_nothing(monkeypatch):
     events = []
     conn = FakeRedis(port=6379, events=events)
     conn.config_get = None  # any CONFIG GET would blow up
-    monkeypatch.setattr(remote_db, "ssh_tunnel_redisconn", lambda *_a, **_k: (conn, None))
+    monkeypatch.setattr(
+        remote_db, "ssh_tunnel_redisconn", lambda *_a, **_k: (conn, None)
+    )
     monkeypatch.setattr(
         remote_db,
         "check_dataset_remote_requirements",
