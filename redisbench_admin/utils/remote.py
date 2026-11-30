@@ -809,6 +809,8 @@ def fetch_remote_setup_git_url(git_url, temporary_dir=None, destroy=False):
     setup = None
     branch = "master"
     path = "/"
+    # a plain repo URL (no /tree/<branch>/<path> suffix) is cloned as-is
+    repo = git_url
 
     tree_pos = git_url.find("tree")
     if tree_pos > 0:
