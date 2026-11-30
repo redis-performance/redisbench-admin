@@ -346,6 +346,9 @@ You can change the metric and metric mode via `--metric_name` and `--metric_mode
 
 By default, the tool checks for the last week datapoints, and uses the most recent one per branch.
 You can control the time-range of the comparison using `--from_timestamp` and `--to_timestamp` arguments.
+To discard only the comparison branch samples taken before a given point in time (e.g. after the branch code
+changed significantly), use `--comparison_from_timestamp` (ms since epoch): the baseline window is left untouched,
+and the PR comment notes from when the comparison samples are taken.
 
 `--running_platform <name>` restricts the comparison to the series pushed with that
 platform (see [Separating results per platform](#separating-results-per-platform---running_platform)).

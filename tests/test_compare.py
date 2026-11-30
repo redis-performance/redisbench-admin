@@ -9,6 +9,7 @@ import yaml
 
 from redisbench_admin.compare.args import create_compare_arguments
 from redisbench_admin.compare.compare import (
+    _latest_timestamp,
     arch_filters,
     build_upsert_marker,
     check_regression_comment,
@@ -109,6 +110,7 @@ def _run_comparison(
     architectures: Optional[str] = None,
     no_cross_arch: bool = False,
     running_platform: Optional[str] = None,
+    extra_args: Optional[list[str]] = None,
 ) -> CompareResult:
     """Helper to run comparison logic.
 
@@ -149,6 +151,7 @@ def _run_comparison(
         cli_args += ["--no-cross-arch"]
     if running_platform is not None:
         cli_args += ["--running_platform", running_platform]
+    cli_args += extra_args or []
     args = parser.parse_args(args=cli_args)
     return CompareResult(*compare_command_logic(args, "tool", "v0"))
 
@@ -733,15 +736,73 @@ def test_compare_running_platform_unset_keeps_legacy_series() -> None:
     assert compare("a").total_comparison_points == 0
 
 
+def test_compare_comparison_from_timestamp_drops_older_samples() -> None:
+    """--comparison_from_timestamp drops the comparison samples taken before
+    it, while the baseline, whose samples are all older, is still read."""
+    conn = _get_redis_connection()
+    if conn is None:
+        pytest.skip("Redis not available (RTS_DATASINK_HOST or RTS_PORT not set)")
+    rts, rts_host, rts_port, rts_pass = conn
+    rts.flushall()
+
+    for branch in ("master", "feature"):
+        _export_benchmark_data(rts_host, rts_port, rts_pass, branch, "org", "repo")
+    # Halve the exported comparison samples, as if from older and slower code,
+    # then add a sample of the current code, back to the baseline value.
+    feature_keys = rts.keys("*/feature/*")
+    samples = {key: rts.ts().range(key, "-", "+") for key in feature_keys}
+    reset_ms = max(ts for points in samples.values() for ts, _ in points) + 1
+    for key, points in samples.items():
+        for ts, value in points:
+            rts.ts().add(key, ts, value / 2, duplicate_policy="last")
+        rts.ts().add(key, reset_ms + 1000, points[-1][1])
+
+    def run(comparison_from_ms: int) -> CompareResult:
+        return _run_comparison(
+            rts_host,
+            rts_port,
+            rts_pass,
+            "master",
+            "feature",
+            "org",
+            "repo",
+            extra_args=[
+                "--last_n_comparison",
+                "20",
+                "--comparison_from_timestamp",
+                str(comparison_from_ms),
+            ],
+        )
+
+    mixed = run(0)
+    assert mixed.total_unstable_comparison == mixed.total_comparison_points > 0
+    assert "comparison samples from" not in mixed.comment_body
+
+    # A cutoff that keeps every sample changes nothing but the time period.
+    first_ms = min(ts for points in samples.values() for ts, _ in points)
+    cut = run(first_ms)
+    assert cut.total_unstable_comparison == cut.total_comparison_points > 0
+    assert "(comparison samples from " in cut.comment_body
+
+    reset = run(reset_ms)
+    assert reset.total_stable == reset.total_comparison_points > 0
+    assert "N/A" not in reset.comment_body
+
+
 # ----------------------------------------------------------------------------
-# Unit tests for the arch filters and the PR-comment upsert marker / matcher.
-# No live RTS required.
+# Unit tests. No live RTS required.
 # ----------------------------------------------------------------------------
 
 
 def test_arch_filters() -> None:
     assert arch_filters("x86_64") == ["arch!=aarch64"]
     assert arch_filters("aarch64") == ["arch=aarch64"]
+
+
+def test_latest_timestamp() -> None:
+    assert _latest_timestamp(None, None) is None
+    assert _latest_timestamp("100", None) == 100
+    assert _latest_timestamp(100, 200) == 200
 
 
 class _FakeComment:

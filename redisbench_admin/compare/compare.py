@@ -40,6 +40,12 @@ def arch_filters(architecture):
     return [f"arch={architecture}"]
 
 
+def _latest_timestamp(*timestamps_ms):
+    """Return the latest of the given ms timestamps, ignoring unset ones."""
+    timestamps_ms = [int(ts) for ts in timestamps_ms if ts is not None]
+    return max(timestamps_ms) if timestamps_ms else None
+
+
 def get_project_compare_zsets(triggering_env, org, repo):
     return "ci.benchmarks.redislabs/{}/{}/{}:compare:pull_requests:zset".format(
         triggering_env, org, repo
@@ -123,6 +129,7 @@ def _render_section(
     first_n_baseline,
     first_n_comparison,
     grafana_link_base,
+    comparison_from_ts_ms=None,
 ):
     """Run compute_regression_table for one (baseline_arch, comparison_arch,
     baseline_branch, comparison_branch) tuple and render its markdown body.
@@ -182,6 +189,7 @@ def _render_section(
         first_n_baseline,
         first_n_comparison,
         grafana_link_base,
+        comparison_from_ts_ms=comparison_from_ts_ms,
     )
     totals = {
         "total_improvements": total_improvements,
@@ -396,6 +404,7 @@ def compare_command_logic(args, project_name, project_version):
         tf_triggering_env,
     )
     from_ts_ms = args.from_timestamp
+    comparison_from_ts_ms = getattr(args, "comparison_from_timestamp", None)
     to_ts_ms = args.to_timestamp
     from_date = args.from_date
     to_date = args.to_date
@@ -632,6 +641,7 @@ def compare_command_logic(args, project_name, project_version):
                     first_n_baseline,
                     first_n_comparison,
                     grafana_link_base,
+                    comparison_from_ts_ms=comparison_from_ts_ms,
                 )
             )
             per_arch_results.append(
@@ -726,7 +736,9 @@ def compare_command_logic(args, project_name, project_version):
                     last_n_comparison,
                     metric_mode,
                     from_date,
-                    from_ts_ms,
+                    # Both sides are the comparison branch, so samples older
+                    # than its reset are dropped on both.
+                    _latest_timestamp(from_ts_ms, comparison_from_ts_ms),
                     to_date,
                     to_ts_ms,
                     use_metric_context_path,
@@ -736,6 +748,7 @@ def compare_command_logic(args, project_name, project_version):
                     first_n_baseline,
                     first_n_comparison,
                     grafana_link_base,
+                    comparison_from_ts_ms=comparison_from_ts_ms,
                 )
                 if xa_had_data:
                     comment_body += (
@@ -794,6 +807,7 @@ def compare_command_logic(args, project_name, project_version):
                 first_n_baseline,
                 first_n_comparison,
                 grafana_link_base,
+                comparison_from_ts_ms=comparison_from_ts_ms,
             )
         )
         if had_data:
@@ -1057,6 +1071,7 @@ def compute_regression_table(
     first_n_baseline=-1,
     first_n_comparison=-1,
     grafana_link_base=None,
+    comparison_from_ts_ms=None,
 ):
     START_TIME_NOW_UTC, _, _ = get_start_time_vars()
     START_TIME_LAST_MONTH_UTC = START_TIME_NOW_UTC - datetime.timedelta(days=31)
@@ -1068,10 +1083,20 @@ def compute_regression_table(
         from_ts_ms = int(from_date.timestamp() * 1000)
     if to_ts_ms is None:
         to_ts_ms = int(to_date.timestamp() * 1000)
+    comparison_from_ts_ms = _latest_timestamp(from_ts_ms, comparison_from_ts_ms)
     from_human_str = humanize.naturaltime(
         dt.datetime.utcfromtimestamp(from_ts_ms / 1000)
     )
     to_human_str = humanize.naturaltime(dt.datetime.utcfromtimestamp(to_ts_ms / 1000))
+    # The table headers keep "Time Period from", which check_regression_comment
+    # matches to find the comment to update.
+    time_period_str = from_human_str
+    if comparison_from_ts_ms > int(from_ts_ms):
+        time_period_str += " (comparison samples from {})".format(
+            humanize.naturaltime(
+                dt.datetime.utcfromtimestamp(comparison_from_ts_ms / 1000)
+            )
+        )
     logging.info(
         "Using a time-delta from {} to {}".format(from_human_str, to_human_str)
     )
@@ -1160,6 +1185,7 @@ def compute_regression_table(
         to_date,
         tf_github_org,
         tf_github_repo,
+        comparison_from_ts_ms=comparison_from_ts_ms,
     )
     logging.info(
         "Printing differential analysis between {} and {}".format(
@@ -1228,7 +1254,7 @@ def compute_regression_table(
         table_name="Performance Improvements - Comparison between {} and {}.\n\nTime Period from {}. (environment used: {})\n".format(
             baseline_str,
             comparison_str,
-            from_human_str,
+            time_period_str,
             baseline_deployment_name,
         ),
         headers=[
@@ -1246,7 +1272,7 @@ def compute_regression_table(
         table_name="Performance Regressions and Issues - Comparison between {} and {}.\n\nTime Period from {}. (environment used: {})\n".format(
             baseline_str,
             comparison_str,
-            from_human_str,
+            time_period_str,
             baseline_deployment_name,
         ),
         headers=[
@@ -1429,7 +1455,10 @@ def from_rts_to_regression_table(
     to_date=None,
     tf_github_org=None,
     tf_github_repo=None,
+    comparison_from_ts_ms=None,
 ):
+    if comparison_from_ts_ms is None:
+        comparison_from_ts_ms = from_ts_ms
     print_all = print_regressions_only is False and print_improvements_only is False
     table = []
     detected_regressions = []
@@ -1555,7 +1584,7 @@ def from_rts_to_regression_table(
             )
             for ts_name_comparison in comparison_timeseries:
                 datapoints_inner = rts.ts().revrange(
-                    ts_name_comparison, from_ts_ms, to_ts_ms
+                    ts_name_comparison, comparison_from_ts_ms, to_ts_ms
                 )
                 comparison_datapoints.extend(datapoints_inner)
 
@@ -1650,6 +1679,7 @@ def from_rts_to_regression_table(
                         tf_github_org,
                         tf_github_repo,
                         verbose,
+                        comparison_from_ts_ms=comparison_from_ts_ms,
                     )
 
                     # Check client-side latency metrics
@@ -1679,6 +1709,7 @@ def from_rts_to_regression_table(
                         tf_github_org,
                         tf_github_repo,
                         verbose,
+                        comparison_from_ts_ms=comparison_from_ts_ms,
                     )
 
                     # Combine results from both server and client side
@@ -1780,6 +1811,7 @@ def from_rts_to_regression_table(
                                     tf_github_org,
                                     tf_github_repo,
                                     verbose,
+                                    comparison_from_ts_ms=comparison_from_ts_ms,
                                 )
 
                                 if confidence_note:
@@ -1955,6 +1987,7 @@ def check_client_side_latency(
     tf_github_org=None,
     tf_github_repo=None,
     verbose=False,
+    comparison_from_ts_ms=None,
 ):
     """
     Check client-side latency metrics to provide additional validation for regression detection.
@@ -1962,6 +1995,8 @@ def check_client_side_latency(
     Returns:
         tuple: (note_string, confirms_regression_bool, regression_details_dict)
     """
+    if comparison_from_ts_ms is None:
+        comparison_from_ts_ms = from_ts_ms
     logging.info(f"Starting client-side latency check for test: {test_name}")
     try:
         # Client-side latency metrics to check
@@ -2040,7 +2075,7 @@ def check_client_side_latency(
             # Get client-side latency data
             baseline_client_data = rts.ts().revrange(baseline_ts, from_ts_ms, to_ts_ms)
             comparison_client_data = rts.ts().revrange(
-                comparison_ts, from_ts_ms, to_ts_ms
+                comparison_ts, comparison_from_ts_ms, to_ts_ms
             )
 
             if len(baseline_client_data) == 0 or len(comparison_client_data) == 0:
@@ -2240,6 +2275,7 @@ def perform_variance_and_p99_analysis(
     tf_github_org=None,
     tf_github_repo=None,
     verbose=False,
+    comparison_from_ts_ms=None,
 ):
     """
     Perform 3rd-level analysis using variance and p99 metrics to assess confidence in regression detection.
@@ -2247,6 +2283,8 @@ def perform_variance_and_p99_analysis(
     Returns:
         tuple: (confidence_note, high_confidence_bool)
     """
+    if comparison_from_ts_ms is None:
+        comparison_from_ts_ms = from_ts_ms
     try:
         logging.info(f"Starting variance and p99 analysis for {test_name}")
 
@@ -2393,7 +2431,7 @@ def perform_variance_and_p99_analysis(
                 baseline_p99_data.extend(datapoints)
 
             for ts_name in comparison_ts_list:
-                datapoints = rts.ts().revrange(ts_name, from_ts_ms, to_ts_ms)
+                datapoints = rts.ts().revrange(ts_name, comparison_from_ts_ms, to_ts_ms)
                 comparison_p99_data.extend(datapoints)
 
             if len(baseline_p99_data) < 3 or len(comparison_p99_data) < 3:
@@ -2529,11 +2567,14 @@ def check_latency_for_unstable_throughput(
     tf_github_org=None,
     tf_github_repo=None,
     verbose=False,
+    comparison_from_ts_ms=None,
 ):
     """
     Check latency (p50) for unstable throughput metrics to provide additional context.
     Returns a tuple: (note_string, confirms_regression_bool, regression_details_dict)
     """
+    if comparison_from_ts_ms is None:
+        comparison_from_ts_ms = from_ts_ms
     logging.info(f"Starting latency check for unstable throughput test: {test_name}")
     try:
         # Build filters for p50 latency metric using both metric=p50 and metric-type=(latencystats)
@@ -2751,7 +2792,7 @@ def check_latency_for_unstable_throughput(
                 baseline_latency_data.extend(datapoints)
 
             for ts_name in comparison_ts_list:
-                datapoints = rts.ts().revrange(ts_name, from_ts_ms, to_ts_ms)
+                datapoints = rts.ts().revrange(ts_name, comparison_from_ts_ms, to_ts_ms)
                 comparison_latency_data.extend(datapoints)
 
             if len(baseline_latency_data) == 0 or len(comparison_latency_data) == 0:
