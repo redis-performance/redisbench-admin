@@ -87,3 +87,25 @@ def test_db_dirname_argument_custom():
         args=["--module_path", "mymodule.so", "--db-dirname", "./data/db"]
     )
     assert args.db_dirname == "./data/db"
+
+
+def test_running_platform_argument():
+    """run-local and run-remote accept --running_platform. It defaults to
+    None so runs that don't pass it keep pushing to the same series."""
+    for create_arguments in (create_run_local_arguments, create_run_remote_arguments):
+        parser = argparse.ArgumentParser(
+            description="test",
+            formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        )
+        parser = create_arguments(parser)
+        args = parser.parse_args(args=["--module_path", "mymodule.so"])
+        assert args.running_platform is None
+        args = parser.parse_args(
+            args=[
+                "--module_path",
+                "mymodule.so",
+                "--running_platform",
+                "x86-aws-m7i.metal-24xl",
+            ]
+        )
+        assert args.running_platform == "x86-aws-m7i.metal-24xl"

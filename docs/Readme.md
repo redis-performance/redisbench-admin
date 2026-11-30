@@ -307,6 +307,27 @@ a standalone redis-server, copy the dataset and module files to the DB VM and ma
 - At the end of each benchmark an output json file is stored with this benchmarks folder and will be named like `<start time>-<deployment type>-<git org>-<git repo>-<git branch>-<test name>-<git sha>.json`
 - In the case of a uncaught exception after we've deployed the environment the benchmark script will always try to teardown the created environment. 
 
+## Separating results per platform (`--running_platform`)
+
+Both `run-local` and `run-remote` accept `--running_platform <name>`, for example the
+instance class the benchmark ran on (`--running_platform x86-aws-m7i.metal-24xl`).
+
+Without it, runs of the same test, deployment and branch push to a single time-series
+no matter which machine they ran on. Labels belong to the series, not to each sample,
+so the latest push overwrites them and results from different hardware can no longer
+be told apart. With it, the platform name is added to the time-series key
+(`.../<test name>/<platform>/<deployment>/...`) and as a `running_platform` label, so
+each platform gets its own series. When the flag is not passed, the keys and labels
+are exactly what they were before the flag existed.
+
+The flag covers the benchmark result series, the `benchmark_duration` and
+`dataset_load_duration` series, and the per-project `total_success` counter. The
+`total_failures` counter and the server-side INFO metrics pushed at the end of a run
+(the `benchmark_end` series) don't carry the platform yet.
+
+To compare one platform's results, pass the same `--running_platform` to `compare`
+(see below).
+
 # Comparing feature branches
 
 You can use the data stored in redistimeseries of different branches to portray a differential analysis between them.
@@ -325,6 +346,14 @@ You can change the metric and metric mode via `--metric_name` and `--metric_mode
 
 By default, the tool checks for the last week datapoints, and uses the most recent one per branch.
 You can control the time-range of the comparison using `--from_timestamp` and `--to_timestamp` arguments.
+
+`--running_platform <name>` restricts the comparison to the series pushed with that
+platform (see [Separating results per platform](#separating-results-per-platform---running_platform)).
+Without it, `compare` doesn't filter on platform: it matches every platform's series
+of a test, as well as the series pushed without a platform. When more than one series
+matches, it keeps only one of them, so the baseline and the comparison values may come
+from different machines. If the project pushes results from more than one platform,
+always pass `--running_platform` to `compare`.
 
 Bellow, you can find an example comparing RedisJSON 1.0 vs master branch:
 

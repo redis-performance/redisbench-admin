@@ -1,9 +1,11 @@
 import argparse
+import json
 import os
 from typing import NamedTuple, Optional
 
 import pytest
 import redis
+import yaml
 
 from redisbench_admin.compare.args import create_compare_arguments
 from redisbench_admin.compare.compare import (
@@ -14,6 +16,9 @@ from redisbench_admin.compare.compare import (
 )
 from redisbench_admin.export.args import create_export_arguments
 from redisbench_admin.export.export import export_command_logic
+from redisbench_admin.run.common import get_start_time_vars
+from redisbench_admin.run.redistimeseries import timeseries_test_sucess_flow
+from redisbench_admin.utils.benchmark_config import process_default_yaml_properties_file
 
 
 class CompareResult(NamedTuple):
@@ -103,6 +108,7 @@ def _run_comparison(
     triggering_env: str = "circleci",
     architectures: Optional[str] = None,
     no_cross_arch: bool = False,
+    running_platform: Optional[str] = None,
 ) -> CompareResult:
     """Helper to run comparison logic.
 
@@ -141,6 +147,8 @@ def _run_comparison(
         cli_args += ["--architectures", architectures]
     if no_cross_arch:
         cli_args += ["--no-cross-arch"]
+    if running_platform is not None:
+        cli_args += ["--running_platform", running_platform]
     args = parser.parse_args(args=cli_args)
     return CompareResult(*compare_command_logic(args, "tool", "v0"))
 
@@ -570,6 +578,158 @@ def test_compare_x86_matches_series_without_arch_label() -> None:
         architectures="x86_64",
     )
     assert result.total_comparison_points > 0
+
+
+def _push_run_results(
+    rts: redis.Redis,
+    github_branch: str,
+    running_platform: Optional[str],
+    row_rate_factor: float = 1.0,
+) -> None:
+    """Push a tsbs result the way run-local and run-remote do, through
+    `timeseries_test_sucess_flow`. `row_rate_factor` scales Totals.rowRate
+    so a platform can be made to look slower."""
+    with open("./tests/test_data/common-properties-v0.1.yml", "r") as yml_file:
+        (
+            _,
+            _,
+            default_metrics,
+            exporter_timemetric_path,
+            _,
+            _,
+        ) = process_default_yaml_properties_file(
+            None, None, None, "1.yml", None, yml_file
+        )
+    with open(
+        "./tests/test_data/tsbs-devops-ingestion-scale100-4days.yml", "r"
+    ) as yml_file:
+        benchmark_config = yaml.safe_load(yml_file)
+    with open(
+        "./tests/test_data/tsbs_load_redistimeseries_result.json", "r"
+    ) as json_file:
+        results_dict = json.load(json_file)
+    results_dict["Totals"]["rowRate"] *= row_rate_factor
+    _, start_time_ms, _ = get_start_time_vars()
+    timeseries_test_sucess_flow(
+        True,
+        "1.0.0",
+        benchmark_config,
+        60,
+        0,
+        default_metrics,
+        "oss-standalone",
+        "oss-standalone",
+        exporter_timemetric_path,
+        results_dict,
+        rts,
+        start_time_ms,
+        "tsbs-devops-ingestion",
+        github_branch,
+        "org",
+        "repo",
+        "circleci",
+        {},
+        running_platform=running_platform,
+    )
+
+
+def _platform_series(rts: redis.Redis, *extra_filters: str) -> list:
+    return rts.ts().queryindex(
+        [
+            "branch=master",
+            "metric=Totals.rowRate",
+            "test_name=tsbs-devops-ingestion",
+            "deployment_name=oss-standalone",
+            "triggering_env=circleci",
+            *extra_filters,
+        ]
+    )
+
+
+def test_compare_running_platform_reads_only_that_platform() -> None:
+    """Runs pushed with --running_platform land in per-platform series that
+    compare's `running_platform=` filter selects. Platform "b" regresses on
+    the comparison branch and platform "a" doesn't; each comparison must
+    only see its own platform."""
+    conn = _get_redis_connection()
+    if conn is None:
+        pytest.skip("Redis not available (RTS_DATASINK_HOST or RTS_PORT not set)")
+    rts, rts_host, rts_port, rts_pass = conn
+    rts.flushall()
+
+    _push_run_results(rts, "master", "a")
+    _push_run_results(rts, "feature", "a")
+    _push_run_results(rts, "master", "b")
+    _push_run_results(rts, "feature", "b", row_rate_factor=0.5)
+
+    series_a = _platform_series(rts, "running_platform=a")
+    assert series_a == [
+        "ci.benchmarks.redislabs/by.branch/circleci/org/repo/"
+        "tsbs-devops-ingestion/a/oss-standalone/master/Totals.rowRate"
+    ]
+    # Without the filter both platforms match, so compare would pick one.
+    assert len(_platform_series(rts)) == 2
+
+    def compare(platform: str) -> CompareResult:
+        return _run_comparison(
+            rts_host,
+            rts_port,
+            rts_pass,
+            "master",
+            "feature",
+            "org",
+            "repo",
+            metric_name="Totals.rowRate",
+            running_platform=platform,
+        )
+
+    result_a = compare("a")
+    assert result_a.total_comparison_points == 1
+    assert result_a.total_stable == 1
+    assert result_a.total_regressions == 0
+
+    result_b = compare("b")
+    assert result_b.total_comparison_points == 1
+    assert result_b.total_regressions == 1
+
+    assert compare("c").total_comparison_points == 0
+
+
+def test_compare_running_platform_unset_keeps_legacy_series() -> None:
+    """Runs without --running_platform keep the legacy key and no
+    `running_platform` label: compare without the flag reads them, and
+    compare with it doesn't."""
+    conn = _get_redis_connection()
+    if conn is None:
+        pytest.skip("Redis not available (RTS_DATASINK_HOST or RTS_PORT not set)")
+    rts, rts_host, rts_port, rts_pass = conn
+    rts.flushall()
+
+    _push_run_results(rts, "master", None)
+    _push_run_results(rts, "feature", None)
+
+    series = _platform_series(rts)
+    assert series == [
+        "ci.benchmarks.redislabs/by.branch/circleci/org/repo/"
+        "tsbs-devops-ingestion/oss-standalone/master/Totals.rowRate"
+    ]
+    assert "running_platform" not in rts.ts().info(series[0]).labels
+
+    def compare(platform: Optional[str]) -> CompareResult:
+        return _run_comparison(
+            rts_host,
+            rts_port,
+            rts_pass,
+            "master",
+            "feature",
+            "org",
+            "repo",
+            metric_name="Totals.rowRate",
+            running_platform=platform,
+        )
+
+    assert compare(None).total_comparison_points == 1
+    assert compare("a").total_comparison_points == 0
 
 
 # ----------------------------------------------------------------------------
