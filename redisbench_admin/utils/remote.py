@@ -848,7 +848,28 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
     probe = rts.ts().pipeline(transaction=False)
     for timeseries_name, _ in entries:
         probe.info(timeseries_name)
-    infos = probe.execute(raise_on_error=False)
+    try:
+        infos = probe.execute(raise_on_error=False)
+    except redis.exceptions.RedisError as e:
+        # raise_on_error=False only covers per-command ResponseErrors. A timeout
+        # or connection error still raises out of execute(); the old per-series
+        # loop counted it and carried on, so keep the "returns counts, does not
+        # raise" contract rather than failing the whole benchmark run.
+        total = sum(len(ts.get("data", {})) for _, ts in entries)
+        logging.error(
+            "Error while probing {} timeseries, no datapoints were pushed: {}".format(
+                len(entries), e
+            )
+        )
+        return total, 0
+    if len(infos) != len(entries):
+        total = sum(len(ts.get("data", {})) for _, ts in entries)
+        logging.error(
+            "Probe returned {} results for {} series; skipping the push.".format(
+                len(infos), len(entries)
+            )
+        )
+        return total, 0
 
     # --- round trip 2: create or realign, then write every datapoint ---
     writer = rts.ts().pipeline(transaction=False)
@@ -875,6 +896,17 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
                 planned.append(("alter", timeseries_name, None))
 
         for timestamp, value in time_series.get("data", {}).items():
+            # The pipeline packs every command before sending anything, so one
+            # value the client cannot encode (None, bool) would raise DataError
+            # for the whole push. Reject it here and count it, as the old
+            # per-datapoint handler did.
+            if value is None or isinstance(value, bool):
+                logging.warning(
+                    "Skipping datapoint ({} : {}) in timeseries named {}: "
+                    "value is not numeric.".format(timestamp, value, timeseries_name)
+                )
+                datapoint_errors += 1
+                continue
             if timestamp is None:
                 # "*" is the auto-timestamp form. Passing the value where the
                 # timestamp belongs, as this branch used to, drops the value
@@ -890,7 +922,15 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
             writer.pexpire(timeseries_name, expire_msecs)
             planned.append(("pexpire", timeseries_name, None))
 
-    results = writer.execute(raise_on_error=False)
+    try:
+        results = writer.execute(raise_on_error=False)
+    except redis.exceptions.RedisError as e:
+        queued_adds = sum(1 for kind, _, _ in planned if kind == "add")
+        logging.error(
+            "Error while writing {} datapoint(s), none are known to have been "
+            "pushed: {}".format(queued_adds, e)
+        )
+        return datapoint_errors + queued_adds, datapoint_inserts
 
     for (kind, timeseries_name, datapoint), result in zip(planned, results):
         if isinstance(result, Exception):
@@ -909,6 +949,11 @@ def push_data_to_redistimeseries(rts, time_series_dict: dict, expire_msecs=0):
                         kind.upper(), timeseries_name, result.__str__()
                     )
                 )
+                if kind in ("create", "alter"):
+                    # TS.ADD auto-creates the key, so the datapoints may still
+                    # have landed -- on a series without its labels. Do not let
+                    # that look like a clean push.
+                    datapoint_errors += 1
         elif kind == "add":
             datapoint_inserts += 1
 

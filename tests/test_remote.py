@@ -873,6 +873,8 @@ class _FakePipeline:
 
     def execute(self, raise_on_error=True):
         self.owner.executions.append(list(self.queued))
+        if len(self.owner.executions) in self.owner.raise_on_execution:
+            raise redis.exceptions.TimeoutError("Timeout reading from socket")
         results = []
         for cmd in self.queued:
             kind, key = cmd[0], cmd[1]
@@ -885,6 +887,8 @@ class _FakePipeline:
                     )
             elif kind == "add" and key in self.owner.failing_adds:
                 results.append(redis.exceptions.ResponseError("TSDB: rejected"))
+            elif kind == "create" and key in self.owner.failing_creates:
+                results.append(redis.exceptions.ResponseError("TSDB: bad create"))
             else:
                 results.append(True)
         return results
@@ -899,9 +903,18 @@ class _FakeTSNamespace:
 
 
 class _FakeRTS:
-    def __init__(self, existing=None, failing_adds=()):
+    def __init__(
+        self,
+        existing=None,
+        failing_adds=(),
+        failing_creates=(),
+        raise_on_execution=(),
+    ):
         self.existing = existing or {}
         self.failing_adds = set(failing_adds)
+        self.failing_creates = set(failing_creates)
+        # 1-based execute() calls that raise, as a socket timeout would
+        self.raise_on_execution = set(raise_on_execution)
         self.executions = []
 
     def ts(self):
@@ -994,3 +1007,37 @@ def test_push_is_a_noop_without_client_or_data():
     rts = _FakeRTS()
     assert push_data_to_redistimeseries(rts, {}) == (0, 0)
     assert rts.executions == [], "an empty push must not talk to the database"
+
+
+def test_push_timeout_on_probe_is_counted_not_raised():
+    tsd = {"a": _series({}, {1000: 1.0}), "b": _series({}, {1000: 2.0, 2000: 3.0})}
+    rts = _FakeRTS(raise_on_execution={1})
+    assert push_data_to_redistimeseries(rts, tsd) == (3, 0)
+    assert len(rts.executions) == 1, "nothing may be written after a failed probe"
+
+
+def test_push_timeout_on_write_is_counted_not_raised():
+    tsd = {"a": _series({}, {1000: 1.0}), "b": _series({}, {1000: 2.0, 2000: 3.0})}
+    rts = _FakeRTS(raise_on_execution={2})
+    assert push_data_to_redistimeseries(rts, tsd) == (3, 0)
+
+
+def test_push_skips_non_numeric_values_and_still_writes_the_rest():
+    tsd = {
+        "none": _series({}, {1000: None}),
+        "bool": _series({}, {1000: True}),
+        "ok": _series({}, {1000: 1.5}),
+    }
+    rts = _FakeRTS()
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert (errors, inserts) == (2, 1)
+    adds = [c for c in rts.executions[1] if c[0] == "add"]
+    assert adds == [("add", "ok", 1000, 1.5)], adds
+
+
+def test_push_failed_create_is_not_a_clean_push():
+    tsd = {"k": _series({"arch": "x86_64"}, {1000: 1.0})}
+    rts = _FakeRTS(failing_creates={"k"})
+    errors, inserts = push_data_to_redistimeseries(rts, tsd)
+    assert errors == 1
+    assert inserts == 1
