@@ -23,6 +23,7 @@ from redisbench_admin.run.git import git_vars_crosscheck
 from redisbench_admin.run.redistimeseries import timeseries_test_sucess_flow
 from redisbench_admin.utils.benchmark_config import (
     get_defaults,
+    get_metadata_tags_from_file,
     parse_exporter_timemetric,
 )
 from redisbench_admin.utils.remote import get_ts_tags_and_name
@@ -80,7 +81,17 @@ def export_command_logic(args, project_name, project_version):
     arch = args.architecture
     logging.info("Using the following architecture on the timeseries: {}".format(arch))
 
-    extra_tags_dict = split_tags_string(args.extra_tags)
+    # Labels from the exporter spec `metadata` section (same semantics as the
+    # benchmark definition `metadata` used by run-local/run-remote). Tags
+    # passed via --extra-tags take precedence over them.
+    extra_tags_dict = get_metadata_tags_from_file(exporter_spec_file)
+    if extra_tags_dict:
+        logging.info(
+            "Using the following metadata tags from exporter spec {}: {}".format(
+                exporter_spec_file, extra_tags_dict
+            )
+        )
+    extra_tags_dict.update(split_tags_string(args.extra_tags))
     if "results_format" not in extra_tags_dict:
         extra_tags_dict["results_format"] = results_format
         logging.info(f"Adding results_format={results_format} to extra tags")

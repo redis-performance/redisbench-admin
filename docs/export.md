@@ -101,6 +101,20 @@ An exporter definition will then consist of:
 
 - metric exporters definition ( `exporter`: currently only `redistimeseries`), specifying which metrics to parse 
   after each benchmark run and push to remote stores.
+- optional `metadata`, a map of extra labels added to every exported time-series, exactly as the benchmark
+  definition `metadata` is used by `run-local`/`run-remote`. If `metadata` holds a `labels` map, only that map is used.
+  This applies to every `--results-format` (json, csv, pyperf-json, google.benchmark) whenever `--exporter-spec-file`
+  is given. Tags passed via `--extra-tags` take precedence over `metadata` keys with the same name.
+
+```yml
+version: 0.5
+metadata:
+  component: "search"
+  test_type: "query"
+exporter:
+  redistimeseries:
+    ...
+```
   
 Bellow you can find a sample exporter definition for `memtier_benchmark`.
 
