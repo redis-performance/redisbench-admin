@@ -128,14 +128,42 @@ def prepare_benchmark_definitions(args):
         default_specs,
         clusterconfig,
     ) = get_defaults(defaults_filename)
+    # test name -> file that first defined it, to detect duplicated test names
+    test_name_files = {}
+    duplicated_test_names = set()
     for usecase_filename in files:
         with open(usecase_filename, "r", encoding="utf8") as stream:
             test_result, benchmark_config, test_name = get_final_benchmark_config(
                 default_kpis, default_remote, stream, usecase_filename
             )
             result &= test_result
-            if test_result:
-                benchmark_definitions[test_name] = benchmark_config
+            if not test_result:
+                continue
+            if test_name in test_name_files:
+                previous_filename = test_name_files[test_name]
+                if os.path.realpath(previous_filename) == os.path.realpath(
+                    usecase_filename
+                ):
+                    logging.warning(
+                        "Benchmark file {} was requested more than once. Using it only once.".format(
+                            usecase_filename
+                        )
+                    )
+                    continue
+                logging.error(
+                    "Test named: {} is defined in more than one file: {} and {}. "
+                    "Test names must be unique. Skipping all definitions of this test.".format(
+                        test_name, previous_filename, usecase_filename
+                    )
+                )
+                duplicated_test_names.add(test_name)
+                result = False
+                continue
+            test_name_files[test_name] = usecase_filename
+            benchmark_definitions[test_name] = benchmark_config
+    # a duplicated name is ambiguous: none of its definitions is run
+    for test_name in duplicated_test_names:
+        del benchmark_definitions[test_name]
     return (
         result,
         benchmark_definitions,

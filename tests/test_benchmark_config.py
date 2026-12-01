@@ -400,3 +400,65 @@ def test_define_benchmark_plan_with_clientconfig_dataset_name():
             "benchmarks"
         ]
     )
+
+
+def _write_benchmark_definition(path, test_name):
+    with open(path, "w") as fd:
+        yaml.safe_dump({"version": 0.2, "name": test_name}, fd)
+    return str(path)
+
+
+def _prepare_benchmark_definitions_for_files(filenames):
+    parser = argparse.ArgumentParser(
+        description="test",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser = create_run_remote_arguments(parser)
+    args = parser.parse_args(
+        args=[
+            "--github_actor",
+            "gh.user",
+            "--module_path",
+            "mymodule.so",
+            "--test",
+            ",".join(filenames),
+        ]
+    )
+    return prepare_benchmark_definitions(args)
+
+
+def test_prepare_benchmark_definitions_duplicate_test_names(tmp_path, caplog):
+    file_a = _write_benchmark_definition(tmp_path / "a.yml", "same-name")
+    file_b = _write_benchmark_definition(tmp_path / "b.yml", "same-name")
+    file_c = _write_benchmark_definition(tmp_path / "c.yml", "other-name")
+    result, benchmark_definitions, _, _, _, _ = (
+        _prepare_benchmark_definitions_for_files([file_a, file_b, file_c])
+    )
+    assert result is False
+    # the duplicated name is ambiguous, so none of its definitions is kept
+    assert list(benchmark_definitions.keys()) == ["other-name"]
+    # the error names the test and both files
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(
+        "same-name" in msg and file_a in msg and file_b in msg for msg in errors
+    ), errors
+
+
+def test_prepare_benchmark_definitions_distinct_test_names(tmp_path):
+    file_a = _write_benchmark_definition(tmp_path / "a.yml", "name-a")
+    file_b = _write_benchmark_definition(tmp_path / "b.yml", "name-b")
+    result, benchmark_definitions, _, _, _, _ = (
+        _prepare_benchmark_definitions_for_files([file_a, file_b])
+    )
+    assert result is True
+    assert sorted(benchmark_definitions.keys()) == ["name-a", "name-b"]
+
+
+def test_prepare_benchmark_definitions_same_file_twice(tmp_path):
+    # listing the same file twice is not a name clash between two files
+    file_a = _write_benchmark_definition(tmp_path / "a.yml", "name-a")
+    result, benchmark_definitions, _, _, _, _ = (
+        _prepare_benchmark_definitions_for_files([file_a, file_a])
+    )
+    assert result is True
+    assert list(benchmark_definitions.keys()) == ["name-a"]

@@ -201,7 +201,7 @@ def run_local_command_logic(args, project_name, project_version):
         )
 
     (
-        _,
+        benchmark_defs_result,
         benchmark_definitions,
         default_metrics,
         exporter_timemetric_path,
@@ -210,6 +210,13 @@ def run_local_command_logic(args, project_name, project_version):
     ) = prepare_benchmark_definitions(args)
 
     return_code = 0
+    if benchmark_defs_result is False:
+        return_code = 1
+        if args.fail_fast:
+            logging.critical(
+                "Detected errors while preparing benchmark definitions. Exiting right away!"
+            )
+            exit(return_code)
     profilers_artifacts_matrix = []
     # we have a map of test-type, dataset-name, topology, test-name
     benchmark_runs_plan = define_benchmark_plan(benchmark_definitions, default_specs)
