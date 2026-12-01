@@ -409,6 +409,55 @@ def test_run_local_command_logic():
         assert e.code == 0
 
 
+def _write_duplicate_benchmark_definitions(tmp_path):
+    filenames = []
+    for basename in ["a.yml", "b.yml"]:
+        path = tmp_path / basename
+        with open(path, "w") as fd:
+            yaml.safe_dump({"version": 0.2, "name": "same-name"}, fd)
+        filenames.append(str(path))
+    return ",".join(filenames)
+
+
+def test_run_local_command_logic_fails_on_duplicate_test_names(tmp_path):
+    parser = argparse.ArgumentParser(
+        description="test",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser = create_run_local_arguments(parser)
+    args = parser.parse_args(
+        args=["--test", _write_duplicate_benchmark_definitions(tmp_path)]
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run_local_module.run_local_command_logic(args, "tool", "v0")
+    assert exc_info.value.code == 1
+
+
+def test_run_local_command_logic_fail_fast_on_duplicate_test_names(
+    tmp_path, monkeypatch
+):
+    parser = argparse.ArgumentParser(
+        description="test",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser = create_run_local_arguments(parser)
+    args = parser.parse_args(
+        args=[
+            "--test",
+            _write_duplicate_benchmark_definitions(tmp_path),
+            "--fail_fast",
+        ]
+    )
+
+    def _must_not_plan(*_args, **_kwargs):
+        raise AssertionError("benchmark plan must not be built with --fail_fast")
+
+    monkeypatch.setattr(run_local_module, "define_benchmark_plan", _must_not_plan)
+    with pytest.raises(SystemExit) as exc_info:
+        run_local_module.run_local_command_logic(args, "tool", "v0")
+    assert exc_info.value.code == 1
+
+
 def test_run_local_mixed_env_no_leak():
     """Regression test: two `mixed` benchmarks sharing (setup, dataset_name)
     plus one `read-only` benchmark must complete without crashing.

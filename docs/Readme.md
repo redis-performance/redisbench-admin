@@ -17,6 +17,8 @@ Bellow, we dive deeper into the benchmark definition file.
 Each benchmark requires a benchmark definition yaml file to present on the current directory. 
 A benchmark definition will then consist of:
 
+- mandatory test name (`name`), which must be unique across all the benchmark definition files of a run. If two files share the same `name`, both files and the test name are logged as an error, none of the definitions with that name is run, and `run-local`/`run-remote` exit with a non-zero code (immediately when `--fail_fast` is set, otherwise after running the remaining tests).
+
 - optional db configuration (`dbconfig`) with the proper dataset definition. If no db config is passed then no dataset is loaded during the system setup. You can specify both local ( path to rdb ) and remote rdb files ( example: ` "https://s3.amazonaws.com/benchmarks.redislabs/redistimeseries/tsbs/datasets/devops/functional/scale-100-redistimeseries_data.rdb"`. As soon as you run the benchmark one on your machine the remote URL is translated to a local path `./datasets/<filename>` within the benchmarks folder. **Please do not push large RDB files to git!!!.**
 
 - mandatory client configuration (`clientconfig`) specifing the parameters to pass to the benchmark tool tool. The properties allowed here are: `tool`, `min-tool-version`, `tool_source`, `parameters`. If you don't have the required tools and the `tool_source` property is specified then the benchmark client will be downloaded once to a local path `./binaries/<tool>`. 
