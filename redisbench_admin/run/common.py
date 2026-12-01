@@ -50,6 +50,7 @@ from redisbench_admin.utils.benchmark_config import (
     parse_exporter_metrics_definition,
     parse_exporter_timemetric_definition,
     check_required_modules,
+    get_default_setup_names,
 )
 from redisbench_admin.utils.utils import _dbconfig_value, redact_command
 from redisbench_admin.utils.redisgraph_benchmark_go import (
@@ -731,48 +732,62 @@ def extract_test_feasible_setups(
     benchmark_config, param, default_specs, backwards_compatible=True
 ):
     feasible_setups_map = {}
-    if param in benchmark_config:
-        feasible_setups_list = benchmark_config[param]
-        for setup_name in feasible_setups_list:
-            if default_specs is not None:
-                feasible_setups_map[setup_name] = {}
-                # fmt: off
-                #  spec:
-                #   setups:
-                #   - name: oss-standalone
-                #     type: oss-standalone
-                #     redis_topology:
-                #       primaries: 1
-                #       replicas: 1
-                #       placement: "sparse"
-                #     resources:
-                #       requests:
-                #         cpus: "2"
-                #         memory: "10g"
-                #   - name: oss-standalone-threads-6
-                #     type: oss-standalone
-                #     redis_topology:
-                #       primaries: 1
-                #       replicas: 1
-                #       placement: "sparse"
-                #     resources:
-                #       requests:
-                #         cpus: "2"
-                #         memory: "10g"
-                #     dbconfig:
-                #       module-configuration-parameters:
-                #         redisearch:
-                #           WORKERS: 6
-                #           MIN_OPERATION_WORKERS: 6
-                #         module-oss:
-                #           WORKERS: 6
-                #           MIN_OPERATION_WORKERS: 6
-                # fmt: on
-                if "setups" in default_specs:
-                    for setup in default_specs["setups"]:
-                        if setup_name == setup["name"]:
-                            feasible_setups_map[setup_name] = setup
-    if len(feasible_setups_map.keys()) == 0 and backwards_compatible:
+    requested_setups = []
+    if param in benchmark_config and default_specs is not None:
+        requested_setups = benchmark_config[param] or []
+        # fmt: off
+        #  spec:
+        #   setups:
+        #   - name: oss-standalone
+        #     type: oss-standalone
+        #     redis_topology:
+        #       primaries: 1
+        #       replicas: 1
+        #       placement: "sparse"
+        #     resources:
+        #       requests:
+        #         cpus: "2"
+        #         memory: "10g"
+        #   - name: oss-standalone-threads-6
+        #     type: oss-standalone
+        #     redis_topology:
+        #       primaries: 1
+        #       replicas: 1
+        #       placement: "sparse"
+        #     resources:
+        #       requests:
+        #         cpus: "2"
+        #         memory: "10g"
+        #     dbconfig:
+        #       module-configuration-parameters:
+        #         redisearch:
+        #           WORKERS: 6
+        #           MIN_OPERATION_WORKERS: 6
+        #         module-oss:
+        #           WORKERS: 6
+        #           MIN_OPERATION_WORKERS: 6
+        # fmt: on
+        default_setups = default_specs.get("setups") or []
+        for setup_name in requested_setups:
+            for setup in default_setups:
+                if setup_name == setup.get("name"):
+                    feasible_setups_map[setup_name] = setup
+            if setup_name not in feasible_setups_map:
+                # only known setups go into the map: an empty entry would
+                # crash later on (KeyError: 'type') when the test is run
+                logging.error(
+                    f"Skipping unknown setup '{setup_name}' for test "
+                    f"'{benchmark_config.get('name')}': it is not defined in "
+                    f"the defaults file. Available setups: "
+                    f"{get_default_setup_names(default_specs)}"
+                )
+    # the backwards compatible setup is only for tests that do not name any
+    # setup; a test whose setups are all unknown must not silently run on it
+    if (
+        len(feasible_setups_map.keys()) == 0
+        and len(requested_setups) == 0
+        and backwards_compatible
+    ):
         setup_name = "oss-standalone"
         setup_type = "oss-standalone"
         OVERRIDE_SETUP_TYPE = os.getenv("OVERRIDE_SETUP_TYPE", None)

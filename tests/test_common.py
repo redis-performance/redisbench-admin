@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import logging
 from unittest import TestCase
 
 import argparse
@@ -786,3 +787,70 @@ def test_extract_input_file_url_from_parameters():
         entry_missing_param_list, "ftsb_redisearch"
     )
     assert result is None
+
+
+def _get_v03_default_specs():
+    _, _, _, _, default_specs, _ = get_defaults(
+        "./tests/test_data/common-properties-v0.3.yml"
+    )
+    return default_specs
+
+
+def test_extract_test_feasible_setups_unknown_setup_name(caplog):
+    # issue #214: an unknown setup name used to be kept as an empty dict,
+    # which made get_setup_type_and_primaries_count raise KeyError: 'type'
+    default_specs = _get_v03_default_specs()
+    benchmark_config = {
+        "name": "my-test",
+        "setups": ["oss-standalone", "oss-standalone-typo"],
+    }
+    with caplog.at_level(logging.ERROR):
+        test_setups = extract_test_feasible_setups(
+            benchmark_config, "setups", default_specs
+        )
+    for setup_settings in test_setups.values():
+        n, t, c = get_setup_type_and_primaries_count(setup_settings)
+        assert (n, t, c) == ("oss-standalone", "oss-standalone", 1)
+    assert list(test_setups.keys()) == ["oss-standalone"]
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "my-test" in errors[0]
+    assert "oss-standalone-typo" in errors[0]
+    assert "oss-cluster-30-primaries" in errors[0]
+
+
+def test_extract_test_feasible_setups_only_unknown_setup_names(caplog):
+    # a test that only asks for unknown setups must not silently fall back to
+    # the backwards compatible oss-standalone setup
+    default_specs = _get_v03_default_specs()
+    benchmark_config = {"name": "my-test", "setups": ["typo-1", "typo-2"]}
+    with caplog.at_level(logging.ERROR):
+        test_setups = extract_test_feasible_setups(
+            benchmark_config, "setups", default_specs
+        )
+    assert test_setups == {}
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2
+    assert "typo-1" in errors[0]
+    assert "typo-2" in errors[1]
+
+
+def test_extract_test_feasible_setups_backwards_compatible_fallback():
+    default_specs = _get_v03_default_specs()
+    for benchmark_config, specs in [
+        # no setups on the test: fall back to oss-standalone, as before
+        ({"name": "my-test"}, default_specs),
+        ({"name": "my-test", "setups": []}, default_specs),
+        # no defaults spec to resolve setups against: fall back, as before
+        ({"name": "my-test", "setups": ["oss-cluster-3-primaries"]}, None),
+    ]:
+        test_setups = extract_test_feasible_setups(benchmark_config, "setups", specs)
+        assert list(test_setups.keys()) == ["oss-standalone"]
+        n, t, c = get_setup_type_and_primaries_count(test_setups["oss-standalone"])
+        assert (n, t, c) == ("oss-standalone", "oss-standalone", 1)
+        assert (
+            extract_test_feasible_setups(
+                benchmark_config, "setups", specs, backwards_compatible=False
+            )
+            == {}
+        )
