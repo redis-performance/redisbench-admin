@@ -5,6 +5,7 @@
 #
 import logging
 import datetime as dt
+import re
 import redis
 from jsonpath_ng import parse
 
@@ -176,6 +177,155 @@ def collect_redis_metrics(
             kv_overall[metric_name] = metric_value
 
     return start_time_ms, res, kv_overall
+
+
+# Prefixes collect_redis_metrics produces for the per-command INFO sections:
+# "<section>_<info field>_<inner key>[_shard_<n>]", e.g.
+# "commandstats_cmdstat_get_calls" or "latencystats_latency_percentiles_usec_get_p50".
+COMMANDSTATS_METRIC_PREFIX = "commandstats_cmdstat_"
+LATENCYSTATS_METRIC_PREFIX = "latencystats_latency_percentiles_usec_"
+
+# Inner keys Redis emits per cmdstat_<command> entry, longest first so that
+# "usec_per_call" is matched before "usec". latencystats emits percentile keys
+# ("p50", "p99", "p99.9", ...) instead, matched by _PERCENTILE_METRIC_RE since the
+# percentile set is configurable (latency-tracking-info-percentiles).
+COMMANDSTATS_METRIC_SUFFIXES = (
+    "usec_per_call",
+    "rejected_calls",
+    "failed_calls",
+    "calls",
+    "usec",
+)
+_PERCENTILE_METRIC_RE = re.compile(r"^p\d+(?:\.\d+)?$")
+
+# Labels derived from a commandstats/latencystats metric name. "metric" is not here:
+# the caller sets it for every metric, so it is never stale.
+COMMAND_METRIC_DERIVED_LABELS = (
+    "command",
+    "command_and_metric",
+    "command_and_metric_and_setup",
+    "command_and_setup",
+    "shard",
+    "metric_and_shard",
+    "command_and_metric_and_version",
+    "command_and_metric_and_setup_and_version",
+    "command_and_metric_and_branch",
+    "command_and_metric_and_setup_and_branch",
+)
+
+
+def parse_command_metric_name(metric_name, prefix):
+    """Split "<prefix><command>_<metric>[_shard_<n>]" into its parts.
+
+    Returns (command, metric, shard, metric_and_shard), or None when the name does
+    not start with `prefix` or cannot be split. Never raises.
+
+    The command is separated from the metric on the known metric vocabulary,
+    matched from the right, not on the first "_": command names may contain "_"
+    themselves (SORT_RO, EVAL_RO, EVALSHA_RO, FCALL_RO, BITFIELD_RO, GEORADIUS_RO,
+    GEORADIUSBYMEMBER_RO, module commands such as FT._LIST, and any "#" or ":"
+    Redis rewrites to "_" when emitting these stats).
+    """
+    # startswith, not `in`: the slice below is only correct with the prefix at offset 0
+    if not metric_name.startswith(prefix):
+        return None
+    remainder = metric_name[len(prefix) :]
+    if not remainder:
+        return None
+
+    # collect_redis_metrics appends "_shard_<conn_n + 1>" last, so the shard is
+    # always the trailing component and always numeric. Requiring digits keeps a
+    # command or metric that merely contains "_shard_" from being mistaken for one.
+    command_and_metric = remainder
+    shard = "1"
+    head, sep, tail = remainder.rpartition("_shard_")
+    if sep and head and tail.isdigit():
+        command_and_metric, shard = head, tail
+
+    command = metric = ""
+    for candidate in COMMANDSTATS_METRIC_SUFFIXES:
+        if command_and_metric.endswith("_" + candidate):
+            command = command_and_metric[: -(len(candidate) + 1)]
+            metric = candidate
+            break
+    else:
+        head, sep, tail = command_and_metric.rpartition("_")
+        if sep and _PERCENTILE_METRIC_RE.match(tail):
+            command, metric = head, tail
+    if not command:
+        # Unknown metric: fall back to the historical split on the first "_" after
+        # the leading character, so a command starting with "_" (e.g. _FT.SEARCH)
+        # keeps it.
+        head, sep, tail = command_and_metric[1:].partition("_")
+        if not sep or not tail:
+            return None
+        command = command_and_metric[0] + head
+        metric = tail
+
+    metric_and_shard = metric if shard == "1" else "{}_shard_{}".format(metric, shard)
+    return command, metric, shard, metric_and_shard
+
+
+def commandstats_latencystats_process_name(
+    metric_name, prefix, setup_name, variant_labels_dict
+):
+    """Derive the per-command labels of `metric_name` into `variant_labels_dict`.
+
+    Does nothing when `metric_name` does not start with `prefix`. When it does but
+    cannot be parsed, the derived labels are removed instead, so the metric is not
+    exported under the labels of a previous metric sharing the same dict.
+    """
+    if not metric_name.startswith(prefix):
+        return
+    parsed = parse_command_metric_name(metric_name, prefix)
+    if parsed is None:
+        for label in COMMAND_METRIC_DERIVED_LABELS:
+            variant_labels_dict.pop(label, None)
+        return
+    command, metric, shard, metric_and_shard = parsed
+    variant_labels_dict["metric"] = metric
+    variant_labels_dict["command"] = command
+    variant_labels_dict["command_and_metric"] = "{} - {}".format(command, metric)
+    variant_labels_dict["command_and_metric_and_setup"] = "{} - {} - {}".format(
+        command, metric, setup_name
+    )
+    variant_labels_dict["command_and_setup"] = "{} - {}".format(command, setup_name)
+    variant_labels_dict["shard"] = shard
+    variant_labels_dict["metric_and_shard"] = metric_and_shard
+
+    version = variant_labels_dict.get("version")
+    branch = variant_labels_dict.get("branch")
+    if version is not None:
+        variant_labels_dict["command_and_metric_and_version"] = "{} - {} - {}".format(
+            command, metric, version
+        )
+        variant_labels_dict["command_and_metric_and_setup_and_version"] = (
+            "{} - {} - {} - {}".format(command, metric, setup_name, version)
+        )
+    if branch is not None:
+        variant_labels_dict["command_and_metric_and_branch"] = "{} - {} - {}".format(
+            command, metric, branch
+        )
+        variant_labels_dict["command_and_metric_and_setup_and_branch"] = (
+            "{} - {} - {} - {}".format(command, metric, setup_name, branch)
+        )
+
+
+def set_server_side_metric_labels(metric_name, setup_name, variant_labels_dict):
+    """Set the labels of one server-side metric on a dict reused across metrics.
+
+    The export loops bind one `variant_labels_dict` per variant and reuse it for
+    every metric, so the labels a previous commandstats/latencystats metric derived
+    are dropped first; otherwise e.g. a memory metric following it would be
+    exported tagged with that command.
+    """
+    for label in COMMAND_METRIC_DERIVED_LABELS:
+        variant_labels_dict.pop(label, None)
+    variant_labels_dict["metric"] = metric_name
+    for prefix in (COMMANDSTATS_METRIC_PREFIX, LATENCYSTATS_METRIC_PREFIX):
+        commandstats_latencystats_process_name(
+            metric_name, prefix, setup_name, variant_labels_dict
+        )
 
 
 def from_info_to_overall_shard_cpu(benchmark_cpu_stats):
