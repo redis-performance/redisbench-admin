@@ -116,10 +116,6 @@ class PerfDaemon:
                 self.github_sha = data["github_sha"]
 
     def create_app_endpoints(self, app):
-        @app.before_first_request
-        def before_first_request():
-            app.logger.setLevel(logging.INFO)
-
         @app.get("/ping")
         def ping():
             return json.dumps({"result": True})
