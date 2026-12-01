@@ -697,3 +697,43 @@ def test_tear_down_previous_mixed_env_noop_when_keep_env_and_topo(monkeypatch):
     assert tore_down is False
     assert teardown_calls == []
     assert setup_details["env"] is fake_env
+
+
+def test_run_remote_command_logic_fail_fast_on_duplicate_test_names(
+    tmp_path, monkeypatch
+):
+    filenames = []
+    for basename in ["a.yml", "b.yml"]:
+        path = tmp_path / basename
+        with open(path, "w") as fd:
+            yaml.safe_dump({"version": 0.2, "name": "same-name"}, fd)
+        filenames.append(str(path))
+    private_key = tmp_path / "key.pem"
+    private_key.write_text("not-a-real-key")
+
+    parser = argparse.ArgumentParser(
+        description="test",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser = create_run_remote_arguments(parser)
+    args = parser.parse_args(
+        args=[
+            "--test",
+            ",".join(filenames),
+            "--skip-env-vars-verify",
+            "--private_key",
+            str(private_key),
+            "--fail_fast",
+        ]
+    )
+
+    def _must_not_plan(*_args, **_kwargs):
+        raise AssertionError("benchmark plan must not be built with --fail_fast")
+
+    monkeypatch.setattr(
+        "redisbench_admin.run_remote.run_remote.define_benchmark_plan",
+        _must_not_plan,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        run_remote_command_logic(args, "tool", "v0")
+    assert exc_info.value.code == 1

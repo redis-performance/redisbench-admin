@@ -17,17 +17,21 @@ Bellow, we dive deeper into the benchmark definition file.
 Each benchmark requires a benchmark definition yaml file to present on the current directory. 
 A benchmark definition will then consist of:
 
+- mandatory test name (`name`), which must be unique across all the benchmark definition files of a run. If two files share the same `name`, both files and the test name are logged as an error, none of the definitions with that name is run, and `run-local`/`run-remote` exit with a non-zero code (immediately when `--fail_fast` is set, otherwise after running the remaining tests).
+
 - optional db configuration (`dbconfig`) with the proper dataset definition. If no db config is passed then no dataset is loaded during the system setup. You can specify both local ( path to rdb ) and remote rdb files ( example: ` "https://s3.amazonaws.com/benchmarks.redislabs/redistimeseries/tsbs/datasets/devops/functional/scale-100-redistimeseries_data.rdb"`. As soon as you run the benchmark one on your machine the remote URL is translated to a local path `./datasets/<filename>` within the benchmarks folder. **Please do not push large RDB files to git!!!.**
 
 - mandatory client configuration (`clientconfig`) specifing the parameters to pass to the benchmark tool tool. The properties allowed here are: `tool`, `min-tool-version`, `tool_source`, `parameters`. If you don't have the required tools and the `tool_source` property is specified then the benchmark client will be downloaded once to a local path `./binaries/<tool>`. 
 
 - optional ci remote definition (`remote`), with the proper terraform deployment configurations definition. The properties allowed here are `type` and `setup`. Both properties are used to find the proper benchmark specification folder within [redis-performance/testing-infrastructure](https://github.com/redis-performance/testing-infrastructure). As an example, if you specify ` - type: oss-standalone` and `- setup: redistimeseries-m5` the used terraform setup will be described by the setup at [`testing-infrastructure/tree/terraform/oss-standalone-redistimeseries-m5`](https://github.com/redis-performance/testing-infrastructure/tree/master/terraform/oss-standalone-redistimeseries-m5)
 
-- optional list of setups (`setups`) to run the benchmark on. Each name must match a setup `name` under `spec.setups` in the defaults file (`--defaults_filename`, `defaults.yml` by default). A setup name that is not defined there is skipped and logged as an error listing the available setups; the run still executes the test on its known setups but is marked as failed (`run-remote` exits non-zero, or right away with `--fail_fast`). A test that does not list any setup runs on a default `oss-standalone` setup.
+- optional list of setups (`setups`) to run the benchmark on. Each name must match a setup `name` under `spec.setups` in the defaults file (`--defaults_filename`, `defaults.yml` by default). A setup name that is not defined there is skipped and logged as an error listing the available setups; the run still executes the test on its known setups but is marked as failed: `run-local`/`run-remote` exit with a non-zero code (immediately when `--fail_fast` is set, otherwise after running the remaining tests). A test that does not list any setup runs on a default `oss-standalone` setup.
 
 - optional KPIs definition (`kpis`), specifying the target upper or lower bounds for each relevant performance metric. If specified the KPIs definitions constraints the tests passing/failing. 
 
 - optional metric exporters definition ( `exporter`: currently only `redistimeseries`), specifying which metrics to parse after each benchmark run and push to remote stores.
+
+- optional `metadata` map (or `metadata.labels` map), whose key/values are added as labels to every time-series pushed for the benchmark. The same `metadata` section is honored in the `--exporter-spec-file` of `redisbench-admin export` (see [export.md](export.md)), with `--extra-tags` taking precedence on clashing keys.
 
 Sample benchmark definition:
 ```yml

@@ -303,46 +303,34 @@ def define_benchmark_plan(benchmark_definitions, default_specs):
                     "benchmarks"
                 ] = {}
 
-            if (
+            # check if we need to merge dbconfigs from the setup defaults
+            if setup_contains_dbconfig:
+                if "dbconfig" not in test_benchmark_config:
+                    test_benchmark_config["dbconfig"] = {}
+                setup_dbconfig = setup_settings["dbconfig"]
+                benchmark_dbconfig = test_benchmark_config["dbconfig"]
+
+                # Handle legacy list format - convert to dict by merging all entries
+                if isinstance(benchmark_dbconfig, list):
+                    converted_dbconfig = {}
+                    for entry in benchmark_dbconfig:
+                        if isinstance(entry, dict):
+                            converted_dbconfig.update(entry)
+                    benchmark_dbconfig = converted_dbconfig
+
+                logging.info(
+                    f"Merging setup dbconfig: {setup_dbconfig}, with benchmark dbconfig {test_benchmark_config}"
+                )
+                final_db_config = merge_dicts(benchmark_dbconfig, setup_dbconfig)
+                logging.info(f"FINAL DB CONFIG: {final_db_config}")
+                test_benchmark_config["dbconfig"] = final_db_config
+
+            logging.debug(
+                f"final benchmark config for setup: {setup_name} and test: {test_name}. {test_benchmark_config}"
+            )
+            # add benchmark
+            benchmark_runs_plan[benchmark_type][dataset_name][setup_name]["benchmarks"][
                 test_name
-                in benchmark_runs_plan[benchmark_type][dataset_name][setup_name][
-                    "benchmarks"
-                ]
-            ):
-                raise Exception(
-                    "Test named: {} was already present in benchmark definition".format(
-                        test_name
-                    )
-                )
-            else:
-                # check if we need to merge dbconfigs from the setup defaults
-                if setup_contains_dbconfig:
-                    if "dbconfig" not in test_benchmark_config:
-                        test_benchmark_config["dbconfig"] = {}
-                    setup_dbconfig = setup_settings["dbconfig"]
-                    benchmark_dbconfig = test_benchmark_config["dbconfig"]
-
-                    # Handle legacy list format - convert to dict by merging all entries
-                    if isinstance(benchmark_dbconfig, list):
-                        converted_dbconfig = {}
-                        for entry in benchmark_dbconfig:
-                            if isinstance(entry, dict):
-                                converted_dbconfig.update(entry)
-                        benchmark_dbconfig = converted_dbconfig
-
-                    logging.info(
-                        f"Merging setup dbconfig: {setup_dbconfig}, with benchmark dbconfig {test_benchmark_config}"
-                    )
-                    final_db_config = merge_dicts(benchmark_dbconfig, setup_dbconfig)
-                    logging.info(f"FINAL DB CONFIG: {final_db_config}")
-                    test_benchmark_config["dbconfig"] = final_db_config
-
-                logging.debug(
-                    f"final benchmark config for setup: {setup_name} and test: {test_name}. {test_benchmark_config}"
-                )
-                # add benchmark
-                benchmark_runs_plan[benchmark_type][dataset_name][setup_name][
-                    "benchmarks"
-                ][test_name] = test_benchmark_config
+            ] = test_benchmark_config
 
     return benchmark_runs_plan
