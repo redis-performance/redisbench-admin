@@ -39,6 +39,7 @@ from redisbench_admin.run.common import (
     run_redis_post_steps,
 )
 from redisbench_admin.run.metrics import (
+    set_server_side_metric_labels,
     CPU_USAGE_SUMMARY_METRIC_NAMES,
     from_info_to_overall_shard_cpu,
     collect_info_metrics,
@@ -1041,16 +1042,7 @@ def export_redis_metrics(
                     tsname_metric,
                 )
             )
-            variant_labels_dict["metric"] = metric_name
-            commandstats_latencystats_process_name(
-                metric_name, "commandstats_cmdstat_", setup_name, variant_labels_dict
-            )
-            commandstats_latencystats_process_name(
-                metric_name,
-                "latencystats_latency_percentiles_usec_",
-                setup_name,
-                variant_labels_dict,
-            )
+            set_server_side_metric_labels(metric_name, setup_name, variant_labels_dict)
 
             variant_labels_dict["test_name"] = test_name
             if metadata_dict is not None:
@@ -1073,52 +1065,3 @@ def export_redis_metrics(
     datapoint_errors = datapoint_errors + i_errors
     datapoint_inserts = datapoint_inserts + i_inserts
     return datapoint_errors, datapoint_inserts
-
-
-def commandstats_latencystats_process_name(
-    metric_name, prefix, setup_name, variant_labels_dict
-):
-    if prefix in metric_name:
-        command_and_metric_and_shard = metric_name[len(prefix) :]
-        command = (
-            command_and_metric_and_shard[0]
-            + command_and_metric_and_shard[1:].split("_", 1)[0]
-        )
-        metric_and_shard = command_and_metric_and_shard[1:].split("_", 1)[1]
-        metric = metric_and_shard
-        shard = "1"
-        if "_shard_" in metric_and_shard:
-            metric = metric_and_shard.split("_shard_")[0]
-            shard = metric_and_shard.split("_shard_")[1]
-        variant_labels_dict["metric"] = metric
-        variant_labels_dict["command"] = command
-        variant_labels_dict["command_and_metric"] = "{} - {}".format(command, metric)
-        variant_labels_dict["command_and_metric_and_setup"] = "{} - {} - {}".format(
-            command, metric, setup_name
-        )
-        variant_labels_dict["command_and_setup"] = "{} - {}".format(command, setup_name)
-        variant_labels_dict["shard"] = shard
-        variant_labels_dict["metric_and_shard"] = metric_and_shard
-
-        version = None
-        branch = None
-        if "version" in variant_labels_dict:
-            version = variant_labels_dict["version"]
-        if "branch" in variant_labels_dict:
-            branch = variant_labels_dict["branch"]
-
-        if version is not None:
-            variant_labels_dict["command_and_metric_and_version"] = (
-                "{} - {} - {}".format(command, metric, version)
-            )
-            variant_labels_dict["command_and_metric_and_setup_and_version"] = (
-                "{} - {} - {} - {}".format(command, metric, setup_name, version)
-            )
-
-        if branch is not None:
-            variant_labels_dict["command_and_metric_and_branch"] = (
-                "{} - {} - {}".format(command, metric, branch)
-            )
-            variant_labels_dict["command_and_metric_and_setup_and_branch"] = (
-                "{} - {} - {} - {}".format(command, metric, setup_name, branch)
-            )

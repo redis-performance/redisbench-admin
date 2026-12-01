@@ -29,6 +29,8 @@ A benchmark definition will then consist of:
 
 - optional metric exporters definition ( `exporter`: currently only `redistimeseries`), specifying which metrics to parse after each benchmark run and push to remote stores.
 
+- optional `metadata` map (or `metadata.labels` map), whose key/values are added as labels to every time-series pushed for the benchmark. The same `metadata` section is honored in the `--exporter-spec-file` of `redisbench-admin export` (see [export.md](export.md)), with `--extra-tags` taking precedence on clashing keys.
+
 Sample benchmark definition:
 ```yml
 version: 0.2
