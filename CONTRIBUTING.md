@@ -22,7 +22,7 @@ pip install -r dev_requirements.txt
 ```
 
 The package is declared in `pyproject.toml` and managed with [Poetry](https://python-poetry.org/).  
-Python 3.10 or later is required (CI tests 3.11–3.14).
+Python 3.11 or later is required (CI tests 3.11–3.14).
 
 ## Branch naming
 
