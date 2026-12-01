@@ -430,6 +430,8 @@ def process_default_yaml_properties_file(
 
 
 def extract_exporter_metrics(default_config):
+    default_metrics = []
+    exporter_timemetric_path = None
     if "exporter" in default_config:
         default_metrics = parse_exporter_metrics_definition(default_config["exporter"])
         if len(default_metrics) > 0:

@@ -216,7 +216,7 @@ def run_local_command_logic(args, project_name, project_version):
             logging.critical(
                 "Detected errors while preparing benchmark definitions. Exiting right away!"
             )
-            exit(return_code)
+            sys.exit(return_code)
     profilers_artifacts_matrix = []
     # we have a map of test-type, dataset-name, topology, test-name
     benchmark_runs_plan = define_benchmark_plan(benchmark_definitions, default_specs)

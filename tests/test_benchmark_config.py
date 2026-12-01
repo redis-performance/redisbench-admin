@@ -15,6 +15,7 @@ from redisbench_admin.utils.benchmark_config import (
     prepare_benchmark_definitions,
     process_benchmark_definitions_remote_timeouts,
     get_testfiles_to_process,
+    get_defaults,
 )
 from redisbench_admin.run.run import define_benchmark_plan
 
@@ -462,3 +463,19 @@ def test_prepare_benchmark_definitions_same_file_twice(tmp_path):
     )
     assert result is True
     assert list(benchmark_definitions.keys()) == ["name-a"]
+
+
+def test_get_defaults_without_exporter_section(tmp_path):
+    # a defaults file with no `exporter` section used to raise UnboundLocalError
+    defaults_filename = tmp_path / "defaults.yml"
+    with open(defaults_filename, "w") as fd:
+        yaml.safe_dump({"version": 0.5, "spec": {"setups": []}}, fd)
+    defaults = get_defaults(str(defaults_filename))
+    default_metrics, exporter_timemetric_path, default_specs = (
+        defaults[2],
+        defaults[3],
+        defaults[4],
+    )
+    assert default_metrics == []
+    assert exporter_timemetric_path is None
+    assert default_specs == {"setups": []}
