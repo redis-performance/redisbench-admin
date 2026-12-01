@@ -14,6 +14,7 @@ from redisbench_admin.run.cluster import (
     cluster_init_steps,
 )
 from redisbench_admin.run.common import (
+    apply_maxmemory_cap,
     check_dbconfig_tool_requirement,
     get_start_time_vars,
     dbconfig_keyspacelen_check,
@@ -113,6 +114,7 @@ def remote_db_spin(
     ld_library_paths=None,
     extra_libs=None,
     custom_redis_server_path=None,
+    maxmemory_pct=None,
 ):
     """Spin up Redis on the remote DB server and prepare it for benchmarking.
 
@@ -125,6 +127,8 @@ def remote_db_spin(
         remote_temporary_dir: Random subdirectory under *remote_db_dir* on the
             remote DB server used as the Redis working directory
             (e.g. ``/mnt/flash/<random>``).
+        maxmemory_pct: ``--maxmemory-pct`` CLI value (None when not given),
+            which takes precedence over the spec's ``dbconfig.maxmemory_pct``.
     """
     (
         _,
@@ -323,6 +327,8 @@ def remote_db_spin(
         )
         for redis_conn in redis_conns:
             redis_conn.flushall()
+    # Opt-in maxmemory cap: before any data load or init_commands
+    apply_maxmemory_cap(redis_conns, benchmark_config, maxmemory_pct)
     # Run pre-steps before data loading when SEARCH_CREATE_BEFORE_LOAD is enabled
     create_before_load = search_create_before_load(benchmark_config)
     if create_before_load:

@@ -614,6 +614,157 @@ def check_dbconfig_keyspacelen_requirement(
     return required, keyspacelen, keyspacelen_min
 
 
+# --- maxmemory cap ------------------------------------------------------------
+
+GIB = 1024**3
+MAXMEMORY_PCT_KEY = "maxmemory_pct"
+
+
+def parse_maxmemory_pct(value):
+    """Return `value` as an int in [0, 100]; raise ValueError otherwise."""
+    if isinstance(value, bool):
+        raise ValueError("expected an integer, got a boolean")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError("expected an integer, got {}".format(value))
+    pct = int(value)
+    if not 0 <= pct <= 100:
+        raise ValueError("{} is out of range [0, 100]".format(pct))
+    return pct
+
+
+def resolve_maxmemory_pct(cli_pct, benchmark_config, dbconfig_keyname="dbconfig"):
+    """Resolve the maxmemory cap percentage for a benchmark.
+
+    Precedence: `--maxmemory-pct` (when given) > spec `dbconfig.maxmemory_pct`
+    > no cap. A value of 0 explicitly disables the cap, so `--maxmemory-pct 0`
+    turns off a cap the spec asks for. An invalid value is logged and ignored
+    (no cap) rather than failing the run.
+
+    Returns the percentage as an int in (0, 100], or None when no cap applies.
+    """
+    if cli_pct is not None:
+        source, value = "--maxmemory-pct", cli_pct
+    else:
+        source = "{}.{}".format(dbconfig_keyname, MAXMEMORY_PCT_KEY)
+        value = _dbconfig_value(benchmark_config, MAXMEMORY_PCT_KEY, dbconfig_keyname)
+        if value is None:
+            return None
+    try:
+        pct = parse_maxmemory_pct(value)
+    except (TypeError, ValueError) as e:
+        logging.warning(
+            "Ignoring invalid {}={!r} ({}). Not capping maxmemory.".format(
+                source, value, e
+            )
+        )
+        return None
+    if pct == 0:
+        logging.info("maxmemory cap disabled by {}=0".format(source))
+        return None
+    return pct
+
+
+def _compute_maxmemory_cap_bytes(total_system_memory, pct):
+    """Return the host-wide Redis memory budget: pct% of total_system_memory.
+
+    The headroom left for the OS is the remaining (100 - pct)%, so it scales
+    with the host and the budget grows monotonically with the host memory.
+    """
+    return int(total_system_memory * pct / 100)
+
+
+def apply_maxmemory_cap(
+    redis_conns, benchmark_config, cli_pct=None, dbconfig_keyname="dbconfig"
+):
+    """Cap `maxmemory` on every primary to its share of pct% of the host memory.
+
+    No-op (nothing is sent to Redis) unless `--maxmemory-pct` or
+    `dbconfig.maxmemory_pct` asks for a cap. Must be called once the topology
+    is up and before any data is loaded or init_commands are sent.
+
+    Every topology spun up by redisbench-admin places all of its shards on a
+    single DB host (localhost, or the one remote DB server), and only
+    primaries are started. The host budget is therefore split evenly across
+    `redis_conns`, so N shards together never exceed pct% of the host.
+
+    An existing non-zero maxmemory that is already at or below a shard's
+    share is kept: the cap only ever lowers the limit. Failures to read or
+    set the config on a shard are logged and that shard is left untouched.
+
+    Returns the list of per-shard maxmemory values in effect after the call
+    (None for a shard that was left untouched), or None when no cap applies.
+    """
+    pct = resolve_maxmemory_pct(cli_pct, benchmark_config, dbconfig_keyname)
+    if pct is None:
+        return None
+    shards_on_host = len(redis_conns)
+    result = []
+    for shard_n, conn in enumerate(redis_conns):
+        prefix = "maxmemory cap (shard #{} of {})".format(shard_n + 1, shards_on_host)
+        value = None
+        try:
+            memory_info = conn.info("memory")
+            total = int(memory_info.get("total_system_memory", 0))
+            if total <= 0:
+                logging.warning(
+                    "{}: INFO memory has no total_system_memory. Skipping.".format(
+                        prefix
+                    )
+                )
+                result.append(value)
+                continue
+            host_budget = _compute_maxmemory_cap_bytes(total, pct)
+            target = host_budget // shards_on_host
+            if target <= 0:
+                # CONFIG SET maxmemory 0 would mean "unlimited"
+                logging.warning(
+                    "{}: computed limit is {} bytes. Skipping.".format(prefix, target)
+                )
+                result.append(value)
+                continue
+            details = (
+                "{}% of total_system_memory={} is {} bytes ( 4GiB OS reserve "
+                "applied: {} ), split across {} shard(s) on the host".format(
+                    pct,
+                    total,
+                    host_budget,
+                    host_budget < int(total * pct / 100),
+                    shards_on_host,
+                )
+            )
+            existing = int(conn.config_get("maxmemory").get("maxmemory", 0))
+            if 0 < existing <= target:
+                logging.info(
+                    "{}: keeping existing maxmemory={} as it is not above {} ({})".format(
+                        prefix, existing, target, details
+                    )
+                )
+                value = existing
+            else:
+                conn.config_set("maxmemory", target)
+                logging.info(
+                    "{}: lowered maxmemory from {} to {} ({})".format(
+                        prefix,
+                        existing if existing > 0 else "0 (unlimited)",
+                        target,
+                        details,
+                    )
+                )
+                value = target
+            used_memory = int(memory_info.get("used_memory", 0))
+            if used_memory > value:
+                logging.warning(
+                    "{}: used_memory={} is already above maxmemory={}. Writes "
+                    "will be rejected or keys evicted, as per maxmemory-policy.".format(
+                        prefix, used_memory, value
+                    )
+                )
+        except Exception as e:
+            logging.warning("{}: failed to apply ({}). Skipping.".format(prefix, e))
+        result.append(value)
+    return result
+
+
 def _execute_dbconfig_commands(
     benchmark_config,
     r,

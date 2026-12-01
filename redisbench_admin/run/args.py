@@ -3,6 +3,7 @@
 #  Copyright (c) 2021., Redis Labs Modules
 #  All rights reserved.
 #
+import argparse
 import os
 import socket
 
@@ -54,6 +55,16 @@ VALID_ARCHS = [ARCH_X86, ARCH_ARM]
 ARCH = os.getenv("ARCH", ARCH_X86)
 if "x64" in ARCH:
     ARCH = ARCH_X86
+
+
+def maxmemory_pct_arg(value):
+    try:
+        pct = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer, got {!r}".format(value))
+    if not 0 <= pct <= 100:
+        raise argparse.ArgumentTypeError("{} is out of range [0, 100]".format(pct))
+    return pct
 
 
 def common_run_args(parser):
@@ -132,6 +143,13 @@ def common_run_args(parser):
         type=str,
         default=BENCHMARK_REGEX,
         help="specify a test regex pattern to use on the tests directory. by default uses '.*'. If --test is defined this options has no effect.",
+    )
+    parser.add_argument(
+        "--maxmemory-pct",
+        type=maxmemory_pct_arg,
+        required=False,
+        default=None,
+        help="Cap Redis maxmemory to this percentage of the DB host's total_system_memory, split evenly across the shards on the host. Applied after the DB is up and before any data load or dbconfig init_commands, so that a workload outgrowing the host hits Redis OOM errors instead of the kernel OOM killer. Overrides the spec's `dbconfig.maxmemory_pct`. 0 disables the cap, even if the spec asks for one. When neither this flag nor the spec field are set, maxmemory is left untouched. Range: [0, 100].",
     )
     parser.add_argument(
         "--runner-group-member-id",
