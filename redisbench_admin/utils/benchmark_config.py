@@ -434,6 +434,31 @@ def get_metadata_tags(benchmark_config):
     return metadata_tags
 
 
+def get_metadata_tags_from_file(spec_filename):
+    """Read the `metadata` section of a YAML spec file as time-series tags.
+
+    Uses the same rules as get_metadata_tags (a `labels` dict, when present,
+    takes the place of the whole section). Returns {} if the file is missing,
+    can't be parsed, or has no usable `metadata` mapping.
+    """
+    if spec_filename is None or not os.path.exists(spec_filename):
+        return {}
+    try:
+        with open(spec_filename, "r") as stream:
+            spec = yaml.safe_load(stream)
+    except yaml.YAMLError as e:
+        logging.error(
+            "Unable to parse spec file {} while reading its metadata: {}".format(
+                spec_filename, e.__str__()
+            )
+        )
+        return {}
+    if not isinstance(spec, dict) or not isinstance(spec.get("metadata"), dict):
+        return {}
+    metadata_tags = get_metadata_tags(spec)
+    return {str(k): str(v) for k, v in metadata_tags.items()}
+
+
 def get_termination_timeout_secs(benchmark_config):
     timeout_seconds = 600
     if "timeout_seconds" in benchmark_config:

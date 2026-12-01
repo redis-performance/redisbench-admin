@@ -1,0 +1,10 @@
+version: 0.5
+metadata:
+  component: "search"
+  test_type: "query"
+  priority: 1
+exporter:
+  redistimeseries:
+    timemetric: "$.'ALL STATS'.Runtime.'Start time'"
+    metrics:
+      - "$.'BEST RUN RESULTS'.Totals.'Ops/sec'"
