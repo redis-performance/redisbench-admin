@@ -23,6 +23,8 @@ A benchmark definition will then consist of:
 
 - optional ci remote definition (`remote`), with the proper terraform deployment configurations definition. The properties allowed here are `type` and `setup`. Both properties are used to find the proper benchmark specification folder within [redis-performance/testing-infrastructure](https://github.com/redis-performance/testing-infrastructure). As an example, if you specify ` - type: oss-standalone` and `- setup: redistimeseries-m5` the used terraform setup will be described by the setup at [`testing-infrastructure/tree/terraform/oss-standalone-redistimeseries-m5`](https://github.com/redis-performance/testing-infrastructure/tree/master/terraform/oss-standalone-redistimeseries-m5)
 
+- optional list of setups (`setups`) to run the benchmark on. Each name must match a setup `name` under `spec.setups` in the defaults file (`--defaults_filename`, `defaults.yml` by default). A setup name that is not defined there is skipped and logged as an error listing the available setups; the run still executes the test on its known setups but is marked as failed (`run-remote` exits non-zero, or right away with `--fail_fast`). A test that does not list any setup runs on a default `oss-standalone` setup.
+
 - optional KPIs definition (`kpis`), specifying the target upper or lower bounds for each relevant performance metric. If specified the KPIs definitions constraints the tests passing/failing. 
 
 - optional metric exporters definition ( `exporter`: currently only `redistimeseries`), specifying which metrics to parse after each benchmark run and push to remote stores.

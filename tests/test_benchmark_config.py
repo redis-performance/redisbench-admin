@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 
 import yaml
 
@@ -15,6 +16,8 @@ from redisbench_admin.utils.benchmark_config import (
     prepare_benchmark_definitions,
     process_benchmark_definitions_remote_timeouts,
     get_testfiles_to_process,
+    get_default_setup_names,
+    get_unknown_test_setups,
 )
 from redisbench_admin.run.run import define_benchmark_plan
 
@@ -400,3 +403,95 @@ def test_define_benchmark_plan_with_clientconfig_dataset_name():
             "benchmarks"
         ]
     )
+
+
+def test_get_unknown_test_setups():
+    default_specs = {"setups": [{"name": "oss-standalone"}, {"name": "oss-cluster"}]}
+    assert get_default_setup_names(default_specs) == ["oss-standalone", "oss-cluster"]
+    assert get_default_setup_names(None) == []
+    assert get_default_setup_names({}) == []
+    assert get_unknown_test_setups(
+        {"setups": ["oss-standalone", "typo", "oss-cluster"]},
+        "setups",
+        default_specs,
+    ) == ["typo"]
+    assert get_unknown_test_setups({"setups": ["oss-cluster"]}, "setups", {}) == [
+        "oss-cluster"
+    ]
+    # nothing to check: no setups asked for, or no defaults spec to check against
+    assert get_unknown_test_setups({}, "setups", default_specs) == []
+    assert get_unknown_test_setups({"setups": None}, "setups", default_specs) == []
+    assert get_unknown_test_setups({"setups": ["typo"]}, "setups", None) == []
+
+
+def test_prepare_benchmark_definitions_unknown_setup_name(tmp_path, caplog):
+    defaults_filename = str(tmp_path / "defaults.yml")
+    with open(defaults_filename, "w") as fd:
+        yaml.dump(
+            {
+                "exporter": {
+                    "redistimeseries": {
+                        "timemetric": "$.StartTime",
+                        "metrics": ["$.Tests.Overall.rps"],
+                    }
+                },
+                "spec": {
+                    "setups": [
+                        {
+                            "name": "oss-standalone",
+                            "type": "oss-standalone",
+                            "redis_topology": {"primaries": 1},
+                        }
+                    ]
+                },
+            },
+            fd,
+        )
+    test_filename = str(tmp_path / "my-test.yml")
+    with open(test_filename, "w") as fd:
+        yaml.dump(
+            {"name": "my-test", "setups": ["oss-standalone", "oss-standalone-typo"]},
+            fd,
+        )
+
+    parser = argparse.ArgumentParser(
+        description="test",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser = create_run_remote_arguments(parser)
+    args = parser.parse_args(
+        args=[
+            "--github_actor",
+            "gh.user",
+            "--module_path",
+            "mymodule.so",
+            "--defaults_filename",
+            defaults_filename,
+            "--test",
+            test_filename,
+        ]
+    )
+    with caplog.at_level(logging.ERROR):
+        result, benchmark_definitions, _, _, default_specs, _ = (
+            prepare_benchmark_definitions(args)
+        )
+    # flagged as failed like an unreadable test file (non-zero exit / fail-fast
+    # on run-remote), but the test is kept so its known setups still run
+    assert result is False
+    assert list(benchmark_definitions.keys()) == ["my-test"]
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert test_filename in errors[0]
+    assert "my-test" in errors[0]
+    assert "oss-standalone-typo" in errors[0]
+    assert defaults_filename in errors[0]
+
+    benchmark_runs_plan = define_benchmark_plan(benchmark_definitions, default_specs)
+    assert list(benchmark_runs_plan["mixed"]["my-test"].keys()) == ["oss-standalone"]
+
+    # a test using only known setups is still valid
+    with open(test_filename, "w") as fd:
+        yaml.dump({"name": "my-test", "setups": ["oss-standalone"]}, fd)
+    result, benchmark_definitions, _, _, _, _ = prepare_benchmark_definitions(args)
+    assert result is True
+    assert list(benchmark_definitions.keys()) == ["my-test"]

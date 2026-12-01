@@ -8,6 +8,7 @@ import time
 import yaml
 
 from redisbench_admin.run.run import calculate_client_tool_duration_and_check
+from redisbench_admin.run.common import get_setup_type_and_primaries_count
 from redisbench_admin.run.run import define_benchmark_plan
 from redisbench_admin.utils.benchmark_config import process_default_yaml_properties_file
 
@@ -108,3 +109,39 @@ def test_define_benchmark_plan():
         ]
     )
     assert len(benchmark_plan["mixed"]["dataset1"].keys()) == 2
+
+
+def test_define_benchmark_plan_unknown_setup_name():
+    # issue #214: a test listing a setup that the defaults file does not
+    # define used to end up in the plan with empty setup settings, and
+    # run-local/run-remote then crashed with KeyError: 'type'
+    benchmark_definitions = {
+        "test1": {
+            "name": "test1",
+            "dbconfig": {"dataset_name": "dataset1"},
+            "setups": ["oss-standalone", "oss-standalone-does-not-exist"],
+        },
+        "test2": {
+            "name": "test2",
+            "dbconfig": {"dataset_name": "dataset2"},
+            "setups": ["oss-standalone-does-not-exist"],
+        },
+    }
+    with open("./tests/test_data/defaults-with-dbconfig.yml", "r") as yml_file:
+        _, _, _, _, default_specs, _ = process_default_yaml_properties_file(
+            None, None, None, "1.yml", None, yml_file
+        )
+
+    benchmark_plan = define_benchmark_plan(benchmark_definitions, default_specs)
+
+    # same traversal run-local/run-remote do before running each test
+    for dataset_plan in benchmark_plan["mixed"].values():
+        for setup_details in dataset_plan.values():
+            n, t, c = get_setup_type_and_primaries_count(
+                setup_details["setup_settings"]
+            )
+            assert (n, t, c) == ("oss-standalone", "oss-standalone", 1)
+    # the unknown setup is skipped, the known one of the same test still runs,
+    # and a test with only unknown setups is not silently run on oss-standalone
+    assert list(benchmark_plan["mixed"]["dataset1"].keys()) == ["oss-standalone"]
+    assert benchmark_plan["mixed"]["dataset2"] == {}

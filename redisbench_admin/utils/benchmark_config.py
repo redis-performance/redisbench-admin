@@ -136,6 +136,20 @@ def prepare_benchmark_definitions(args):
             result &= test_result
             if test_result:
                 benchmark_definitions[test_name] = benchmark_config
+                unknown_setups = get_unknown_test_setups(
+                    benchmark_config, "setups", default_specs
+                )
+                if len(unknown_setups) > 0:
+                    # keep the test so its known setups still run, but flag
+                    # the run as failed like any other invalid test file
+                    logging.error(
+                        f"Test file {usecase_filename} (test {test_name}) uses "
+                        f"setup(s) {unknown_setups} that are not defined in the "
+                        f"defaults file {defaults_filename}. Those setups will "
+                        f"be skipped. Available setups: "
+                        f"{get_default_setup_names(default_specs)}"
+                    )
+                    result = False
     return (
         result,
         benchmark_definitions,
@@ -144,6 +158,28 @@ def prepare_benchmark_definitions(args):
         default_specs,
         clusterconfig,
     )
+
+
+def get_default_setup_names(default_specs):
+    setup_names = []
+    if default_specs is not None:
+        for setup in default_specs.get("setups") or []:
+            if "name" in setup:
+                setup_names.append(setup["name"])
+    return setup_names
+
+
+def get_unknown_test_setups(benchmark_config, param, default_specs):
+    # without a defaults spec the setup names are not resolved at all and the
+    # backwards compatible oss-standalone setup is used, so none are unknown
+    if default_specs is None or param not in benchmark_config:
+        return []
+    known_setup_names = get_default_setup_names(default_specs)
+    unknown_setups = []
+    for setup_name in benchmark_config[param] or []:
+        if setup_name not in known_setup_names:
+            unknown_setups.append(setup_name)
+    return unknown_setups
 
 
 def process_benchmark_definitions_remote_timeouts(benchmark_definitions):
