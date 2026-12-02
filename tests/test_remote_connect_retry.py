@@ -121,3 +121,21 @@ def test_remote_command_is_not_replayed_when_it_fails(ssh_clients, monkeypatch):
         )
     clients[0].exec_command.assert_called_once()
     sleep.assert_not_called()
+
+
+def test_connect_without_retries_leaves_give_up_logging_to_caller(ssh_clients, caplog):
+    # with max_retries=0 the caller (e.g. the SFTP fetch loop) owns the retry
+    # policy, so an ERROR "Giving up" line here would be misleading
+    error = _connection_refused()
+    ssh_clients(error)
+    with pytest.raises(NoValidConnectionsError):
+        _connect(max_retries=0)
+    assert "Giving up" not in caplog.text
+
+
+def test_connect_logs_give_up_after_exhausting_its_retries(ssh_clients, caplog):
+    error = _connection_refused()
+    ssh_clients(error, error)
+    with pytest.raises(NoValidConnectionsError):
+        _connect(max_retries=1)
+    assert "Giving up connecting to remote server client.example" in caplog.text

@@ -13,8 +13,8 @@ from stat import S_ISDIR
 
 class SSHSession(object):
     # Usage:
-    # Detects DSA or RSA from key_file, either as a string filename or a
-    # file object.  Password auth is possible, but I will judge you for
+    # Expects an RSA (PEM) private key in key_file, either as a string
+    # filename or a file object.  Password auth is possible, but I will judge you for
     # using it. So:
     # ssh=SSHSession('targetserver.com','root',key_file=open('mykey.pem','r'))
     # ssh=SSHSession('targetserver.com','root',key_file='/home/me/mykey.pem')
@@ -27,7 +27,7 @@ class SSHSession(object):
     def __init__(self, hostname, username="root", key_file=None, password=None):
         #
         #  Accepts a file-like object (anything with a readlines() function)
-        #  in either dss_key or rsa_key with a private key.  Since I don't
+        #  with an rsa_key private key.  Since I don't
         #  ever intend to leave a server open to a password auth.
         #
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -42,9 +42,8 @@ class SSHSession(object):
                 key_file = open(key_file, "r")
             key_head = key_file.readline()
             key_file.seek(0)
-            if "DSA" in key_head:
-                keytype = paramiko.DSSKey
-            elif "RSA" in key_head:
+            # DSA (DSSKey) support was removed in paramiko 4.0.
+            if "RSA" in key_head:
                 keytype = paramiko.RSAKey
             else:
                 raise Exception("Can't identify key type")

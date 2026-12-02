@@ -361,6 +361,7 @@ def run_remote_client_tool(
                 private_key,
                 client_local_artifact,
                 client_remote_artifact,
+                port=client_ssh_port,
             )
             final_local_output_artifacts.append(client_local_artifact)
 
@@ -530,6 +531,7 @@ def run_remote_benchmark(
                     private_key,
                     local_results_file,
                     remote_results_file,
+                    port=ssh_port,
                 )
             if type(local_results_files) == list:
                 assert len(local_results_files) == len(remote_results_files)
@@ -541,6 +543,7 @@ def run_remote_benchmark(
                         private_key,
                         local_results_file,
                         remote_results_file,
+                        port=ssh_port,
                     )
         else:
             logging.info(
